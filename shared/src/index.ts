@@ -22,6 +22,14 @@ export const ATTRIBUTES = {
   stageDeadline: "interview.stageDeadline",
 } as const;
 
+export const SENIORITY_LEVELS = {
+  entry: "Entry level (0–2 years)",
+  mid: "Mid level (2–5 years)",
+  senior: "Senior (5–8 years)",
+  lead: "Lead / Staff (8+ years)",
+} as const;
+export type Seniority = keyof typeof SENIORITY_LEVELS;
+
 /**
  * Candidate details from the setup form. The token route validates them and sends them to
  * the agent as dispatch metadata; the agent validates them again before using them.
@@ -29,6 +37,7 @@ export const ATTRIBUTES = {
 export const CandidateProfileSchema = z.object({
   name: z.string().trim().min(1, "Enter your name").max(80),
   targetRole: z.string().trim().min(2, "Enter the role you're interviewing for").max(120),
+  seniority: z.enum(["entry", "mid", "senior", "lead"]).optional(),
   resume: z
     .string()
     .trim()

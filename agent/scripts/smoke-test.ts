@@ -9,7 +9,19 @@
  * Usage (web app + agent must be running):
  *   node scripts/smoke-test.ts --intro path/intro.pcm --interrupt path/interrupt.pcm [--url http://localhost:3000]
  */
-import { AudioFrame, AudioSource, AudioStream, LocalAudioTrack, ParticipantKind, Room, RoomEvent, TrackKind, TrackPublishOptions, TrackSource } from "@livekit/rtc-node";
+import {
+  AudioFrame,
+  AudioSource,
+  AudioStream,
+  LocalAudioTrack,
+  ParticipantKind,
+  Room,
+  RoomEvent,
+  TrackKind,
+  TrackPublishOptions,
+  TrackSource,
+  VideoStream,
+} from "@livekit/rtc-node";
 import type { RemoteParticipant, RemoteTrack } from "@livekit/rtc-node";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -131,9 +143,26 @@ if (!tokenRes.ok) throw new Error(`token route returned ${tokenRes.status}: ${aw
 const details = (await tokenRes.json()) as { serverUrl: string; participantToken: string; roomName: string };
 
 const room = new Room();
+// With an avatar, the interviewer's audio and video come from the avatar participant
+// (also kind AGENT); without one, audio comes from the agent itself.
+const video = { firstFrameAt: 0, frames: 0, width: 0, height: 0, from: "" };
+async function watchVideo(track: RemoteTrack, from: string) {
+  video.from = from;
+  for await (const ev of new VideoStream(track)) {
+    if (!video.frames) video.firstFrameAt = now();
+    video.frames++;
+    video.width = ev.frame.width;
+    video.height = ev.frame.height;
+  }
+}
+let audioFrom = "";
 room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: unknown, participant: RemoteParticipant) => {
-  if (track.kind === TrackKind.KIND_AUDIO && participant.kind === ParticipantKind.AGENT) {
+  if (participant.kind !== ParticipantKind.AGENT) return;
+  if (track.kind === TrackKind.KIND_AUDIO) {
+    audioFrom = participant.identity;
     void watchInterviewer(track);
+  } else if (track.kind === TrackKind.KIND_VIDEO) {
+    void watchVideo(track, participant.identity);
   }
 });
 // Transcript updates for one utterance arrive as several streams sharing lk.segment_id;
@@ -157,7 +186,7 @@ console.log(`joined ${details.roomName}`);
 
 try {
   // 1. Greeting
-  const greet = await waitFor("start", tJoin, 30000);
+  const greet = await waitFor("start", tJoin, 60000);
   result.joinToGreetingMs = greet ? Math.round(greet.t - tJoin) : null;
   if (!greet) throw new Error("interviewer never spoke");
   const greetEnd = await waitFor("end", greet.t, 30000);
@@ -187,6 +216,10 @@ try {
 } finally {
   await sleep(1500);
   running = false;
+  result.interviewerAudioFrom = audioFrom || null;
+  result.avatarVideo = video.frames
+    ? `${video.width}x${video.height}, ${video.frames} frames, first at ${((video.firstFrameAt - tJoin) / 1000).toFixed(1)} s, from ${video.from}`
+    : null;
   console.log(JSON.stringify(result, null, 2));
   const timeline = [
     ...speech.map((e) => ({ label: `interviewer speech ${e.type}`, t: e.t })),

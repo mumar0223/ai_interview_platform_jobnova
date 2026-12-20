@@ -28,10 +28,13 @@ my-app/
 ├─ app/
 │  ├─ page.tsx           setup form -> interview room
 │  └─ api/token/route.ts LiveKit token + interviewer dispatch
-├─ components/interview/ setup form, room (voice visualizer, transcript, controls)
+├─ components/
+│  ├─ interview/    setup form, room (avatar video, transcript, mic control)
+│  └─ ui/           shadcn/ui components (Base UI, neutral theme)
 ├─ agent/           LiveKit Agents worker (@jobnova/agent)
 │  ├─ src/
 │  │  ├─ main.ts            worker entry: Gemini Live session per interview
+│  │  ├─ avatar.ts          Tavus avatar, falls back to voice-only on failure
 │  │  ├─ prompts.ts         interviewer persona and voice rules
 │  │  ├─ session-logging.ts reply timing + debug transcripts
 │  │  ├─ config.ts          loads and validates env vars
@@ -77,7 +80,11 @@ and LiveKit Cloud India South:
 | Candidate stops speaking -> interviewer starts replying | 1.7–2.6 s (one outlier at 4.5 s) |
 | Candidate interrupts -> interviewer goes quiet | 1.0–1.9 s (one outlier at 3.3 s) |
 
-The reply latency includes Gemini's own wait to decide the candidate has finished.
+The reply latency includes Gemini's own wait to decide the candidate has finished. With the
+Tavus avatar, the avatar joins about 3 s after the agent and its video is 1280x712.
+
+If Tavus fails to start (bad pal, no credits, join timeout), the agent logs the reason and
+the interview continues voice-only.
 
 The Vertex service account needs only the **Vertex AI User** role. `asia-south1` (Mumbai)
 measured fastest for `gemini-3.8-live`; set `LIVE_VOICE_LOCATION` to change it.
@@ -86,7 +93,7 @@ measured fastest for `gemini-3.8-live`; set `LIVE_VOICE_LOCATION` to change it.
 
 - [x] Phase 0: project setup, agent worker registers with LiveKit
 - [x] Phase 1: voice loop with Gemini Live
-- [ ] Phase 2: Tavus avatar
+- [x] Phase 2: Tavus avatar, shadcn/ui interface with light and dark themes
 - [ ] Phase 3: two interview stages, handoff and timer fallback
 - [ ] Phase 4: interruption and latency tuning
 - [ ] Phase 5: interview UI

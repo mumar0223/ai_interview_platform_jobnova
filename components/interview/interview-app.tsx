@@ -1,8 +1,9 @@
 "use client";
 
-import { LiveKitRoom, RoomAudioRenderer } from "@livekit/components-react";
 import type { CandidateProfile } from "@jobnova/shared";
+import { LiveKitRoom, RoomAudioRenderer } from "@livekit/components-react";
 import { useState } from "react";
+import { toast } from "sonner";
 import type { ConnectionDetails } from "@/app/api/token/route";
 import { InterviewRoom } from "./interview-room";
 import { SetupForm } from "./setup-form";
@@ -50,14 +51,18 @@ export function InterviewApp() {
       connect
       audio
       video={false}
-      onDisconnected={() => setDetails(null)}
-      onMediaDeviceFailure={() => setError("Microphone access is needed for the interview. Allow it in your browser and try again.")}
-      onError={(e) => setError(e.message)}
-      className="flex w-full flex-1 flex-col items-center"
+      onDisconnected={() => {
+        setDetails(null);
+        toast("Interview ended", { description: "Thanks for practicing. Start again whenever you're ready." });
+      }}
+      onMediaDeviceFailure={() =>
+        toast.error("Microphone unavailable", {
+          description: "Allow microphone access in your browser, then unmute.",
+        })
+      }
+      onError={(e) => toast.error("Connection problem", { description: e.message })}
+      className="flex flex-1 flex-col"
     >
-      {error && (
-        <p className="mb-4 w-full max-w-3xl rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-300">{error}</p>
-      )}
       <InterviewRoom />
       <RoomAudioRenderer />
     </LiveKitRoom>

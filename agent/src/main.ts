@@ -4,6 +4,7 @@ import * as google from "@livekit/agents-plugin-google";
 import { fileURLToPath } from "node:url";
 import { config } from "./config.ts";
 import { ensureGoogleCredentials } from "./google-auth.ts";
+import { startAvatar } from "./avatar.ts";
 import { attachSessionLogging } from "./session-logging.ts";
 import { greetingInstructions, interviewerInstructions } from "./prompts.ts";
 
@@ -53,13 +54,20 @@ export default defineAgent({
     }, DEFAULT_TIMINGS.maxSessionSec * 1000);
     ctx.addShutdownCallback(async () => clearTimeout(maxSession));
 
+    await ctx.connect();
+    const avatar = await startAvatar(session, ctx.room, config.tavus, logger);
+
     await session.start({
       agent: new voice.Agent({ instructions: interviewerInstructions(candidate) }),
       room: ctx.room,
     });
-    await ctx.connect();
     logger.info(
-      { room: ctx.room.name, model: config.google.model, location: config.google.location },
+      {
+        room: ctx.room.name,
+        model: config.google.model,
+        location: config.google.location,
+        avatar: avatar ? "tavus" : "none",
+      },
       "interview started",
     );
 

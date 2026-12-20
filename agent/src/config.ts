@@ -32,8 +32,14 @@ const EnvSchema = z
     GOOGLE_CLIENT_EMAIL: optional,
     GOOGLE_PRIVATE_KEY: optional,
 
-    TAVUS_API_KEY: required,
+    // Set AVATAR_ENABLED=false to run voice-only (saves Tavus minutes while developing).
+    AVATAR_ENABLED: z.preprocess(
+      blankToUndefined,
+      z.enum(["true", "false"]).default("true").transform((v) => v === "true"),
+    ),
+    TAVUS_API_KEY: optional,
     TAVUS_FACE_ID: optional,
+    // Must be an "echo" pal with LiveKit transport; leave empty to use LiveKit's stock pal.
     TAVUS_PAL_ID: optional,
 
     INTRO_SOFT_LIMIT_SEC: seconds(DEFAULT_TIMINGS.introSoftLimitSec),
@@ -47,6 +53,10 @@ const EnvSchema = z
       message: "set GOOGLE_CLIENT_EMAIL + GOOGLE_PRIVATE_KEY, or GOOGLE_APPLICATION_CREDENTIALS",
     },
   )
+  .refine((e) => !e.AVATAR_ENABLED || e.TAVUS_API_KEY, {
+    path: ["TAVUS_API_KEY"],
+    message: "is required when AVATAR_ENABLED is true",
+  })
   .refine((e) => e.INTRO_SOFT_LIMIT_SEC < e.INTRO_HARD_LIMIT_SEC, {
     path: ["INTRO_SOFT_LIMIT_SEC"],
     message: "must be lower than INTRO_HARD_LIMIT_SEC",
@@ -76,6 +86,7 @@ export const config = {
     privateKey: env.GOOGLE_PRIVATE_KEY,
   },
   tavus: {
+    enabled: env.AVATAR_ENABLED,
     apiKey: env.TAVUS_API_KEY,
     faceId: env.TAVUS_FACE_ID,
     palId: env.TAVUS_PAL_ID,

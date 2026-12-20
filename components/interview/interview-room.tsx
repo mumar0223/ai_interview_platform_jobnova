@@ -1,96 +1,75 @@
 "use client";
 
-import {
-  BarVisualizer,
-  TrackToggle,
-  useLocalParticipant,
-  useRoomContext,
-  useTranscriptions,
-  useVoiceAssistant,
-} from "@livekit/components-react";
-import { Track } from "livekit-client";
-import { useEffect, useMemo, useRef } from "react";
+import { BarVisualizer, useRoomContext, useVoiceAssistant, VideoTrack } from "@livekit/components-react";
+import { PhoneOff } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { MicControl } from "./mic-control";
+import { Transcript } from "./transcript";
 
 const STATE_LABEL: Record<string, string> = {
   disconnected: "Disconnected",
-  connecting: "Connecting…",
-  "pre-connect-buffering": "Connecting…",
-  initializing: "Interviewer is joining…",
-  idle: "Interviewer is joining…",
+  connecting: "Connecting",
+  "pre-connect-buffering": "Connecting",
+  initializing: "Joining",
+  idle: "Joining",
   listening: "Listening",
-  thinking: "Thinking…",
+  thinking: "Thinking",
   speaking: "Speaking",
-  failed: "The interviewer couldn't join",
+  failed: "Couldn't join",
 };
 
 export function InterviewRoom() {
   const room = useRoomContext();
-  const { localParticipant } = useLocalParticipant();
-  const { state, audioTrack } = useVoiceAssistant();
-  const transcriptions = useTranscriptions();
-  const bottomRef = useRef<HTMLDivElement>(null);
-
-  const lines = useMemo(
-    () =>
-      [...transcriptions]
-        .sort((a, b) => a.streamInfo.timestamp - b.streamInfo.timestamp)
-        .filter((t) => t.text.trim())
-        .map((t) => ({
-          id: t.streamInfo.id,
-          fromCandidate: t.participantInfo.identity === localParticipant.identity,
-          text: t.text,
-        })),
-    [transcriptions, localParticipant.identity],
-  );
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [lines]);
+  const { state, audioTrack, videoTrack } = useVoiceAssistant();
+  const live = state === "listening" || state === "thinking" || state === "speaking";
 
   return (
-    <div className="flex w-full max-w-3xl flex-1 flex-col gap-4">
-      <section className="flex h-64 flex-col items-center justify-center gap-4 rounded-2xl border border-white/10 bg-white/5">
-        <BarVisualizer state={state} trackRef={audioTrack} barCount={7} className="interviewer-bars h-24" />
-        <p className="text-sm text-zinc-400" aria-live="polite">
-          {STATE_LABEL[state] ?? state}
-        </p>
-      </section>
-
-      <section className="flex min-h-48 flex-1 flex-col gap-3 overflow-y-auto rounded-2xl border border-white/10 bg-white/5 p-4">
-        {lines.length === 0 ? (
-          <p className="text-sm text-zinc-500">The transcript will appear here.</p>
-        ) : (
-          lines.map((line) => (
-            <div key={line.id} className={line.fromCandidate ? "self-end text-right" : "self-start"}>
-              <span className="block text-xs text-zinc-500">{line.fromCandidate ? "You" : "Interviewer"}</span>
-              <p
-                className={`mt-0.5 inline-block max-w-prose rounded-xl px-3 py-2 text-sm ${
-                  line.fromCandidate ? "bg-sky-500/20 text-sky-50" : "bg-white/10 text-zinc-100"
-                }`}
-              >
-                {line.text}
+    <div className="grid flex-1 gap-4 lg:grid-cols-[minmax(0,1fr)_380px]">
+      <div className="flex min-w-0 flex-col gap-4">
+        <section className="relative aspect-video w-full overflow-hidden rounded-xl border bg-muted">
+          {videoTrack ? (
+            <VideoTrack trackRef={videoTrack} className="size-full object-cover" />
+          ) : (
+            <div className="flex size-full flex-col items-center justify-center gap-4">
+              {live ? (
+                <BarVisualizer state={state} trackRef={audioTrack} barCount={7} className="interviewer-bars h-24" />
+              ) : (
+                <Spinner className="size-6 text-muted-foreground" />
+              )}
+              <p className="text-sm text-muted-foreground">
+                {live ? "Voice only" : "Your interviewer is joining…"}
               </p>
             </div>
-          ))
-        )}
-        <div ref={bottomRef} />
-      </section>
+          )}
 
-      <div className="flex items-center justify-center gap-3">
-        <TrackToggle
-          source={Track.Source.Microphone}
-          className="rounded-full border border-white/15 px-4 py-2 text-sm text-zinc-100 hover:bg-white/10"
-        >
-          Microphone
-        </TrackToggle>
-        <button
-          type="button"
-          onClick={() => room.disconnect()}
-          className="rounded-full bg-rose-500 px-4 py-2 text-sm font-medium text-white hover:bg-rose-400"
-        >
-          End interview
-        </button>
+          <div className="absolute top-3 left-3 flex items-center gap-2">
+            <Badge variant="secondary" className="gap-1.5 bg-background/80 backdrop-blur" aria-live="polite">
+              <span
+                className={`size-1.5 rounded-full ${
+                  state === "speaking"
+                    ? "animate-pulse bg-foreground"
+                    : live
+                      ? "bg-foreground/60"
+                      : "bg-muted-foreground/40"
+                }`}
+              />
+              {STATE_LABEL[state] ?? state}
+            </Badge>
+          </div>
+        </section>
+
+        <div className="flex items-center justify-center gap-2">
+          <MicControl />
+          <Button variant="destructive" size="lg" onClick={() => room.disconnect()}>
+            <PhoneOff data-icon="inline-start" />
+            End interview
+          </Button>
+        </div>
       </div>
+
+      <Transcript />
     </div>
   );
 }
