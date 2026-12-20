@@ -12,6 +12,10 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // The agent worker has its own tsconfig and is type-checked separately.
+    "agent/**",
+    "sample/**",
+    ".npm-cache/**",
   ]),
 ]);
 

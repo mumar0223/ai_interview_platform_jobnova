@@ -1,0 +1,90 @@
+import { DEFAULT_TIMINGS } from "@jobnova/shared";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+
+// Local dev: read the app's root env files (my-app/.env.local, then my-app/.env).
+// process.loadEnvFile never overrides variables that are already set, so real
+// environment variables on a host always win over these files.
+for (const name of [".env.local", ".env"]) {
+  const path = fileURLToPath(new URL(`../../${name}`, import.meta.url));
+  if (existsSync(path)) process.loadEnvFile(path);
+}
+
+const blankToUndefined = (v: unknown) => (typeof v === "string" && v.trim() === "" ? undefined : v);
+const required = z.string().trim().min(1, "is required");
+const optional = z.preprocess(blankToUndefined, z.string().trim().min(1).optional());
+const seconds = (fallback: number) =>
+  z.preprocess(blankToUndefined, z.coerce.number().int().positive().default(fallback));
+
+const EnvSchema = z
+  .object({
+    LIVEKIT_URL: required.regex(/^wss?:\/\//, "must start with wss:// or ws://"),
+    LIVEKIT_API_KEY: required,
+    LIVEKIT_API_SECRET: required,
+
+    GOOGLE_VERTEX_PROJECT: required,
+    LIVE_VOICE_LOCATION: z.preprocess(blankToUndefined, z.string().default("asia-south1")),
+    LIVE_VOICE_MODEL: z.preprocess(blankToUndefined, z.string().default("gemini-3.8-live")),
+    LIVE_VOICE_NAME: z.preprocess(blankToUndefined, z.string().default("Puck")),
+    // Either a key file path, or the service-account email + private key (same as the sample app).
+    GOOGLE_APPLICATION_CREDENTIALS: optional,
+    GOOGLE_CLIENT_EMAIL: optional,
+    GOOGLE_PRIVATE_KEY: optional,
+
+    TAVUS_API_KEY: required,
+    TAVUS_FACE_ID: optional,
+    TAVUS_PAL_ID: optional,
+
+    INTRO_SOFT_LIMIT_SEC: seconds(DEFAULT_TIMINGS.introSoftLimitSec),
+    INTRO_HARD_LIMIT_SEC: seconds(DEFAULT_TIMINGS.introHardLimitSec),
+    EXPERIENCE_LIMIT_SEC: seconds(DEFAULT_TIMINGS.experienceLimitSec),
+  })
+  .refine(
+    (e) => e.GOOGLE_APPLICATION_CREDENTIALS || (e.GOOGLE_CLIENT_EMAIL && e.GOOGLE_PRIVATE_KEY),
+    {
+      path: ["GOOGLE_CLIENT_EMAIL"],
+      message: "set GOOGLE_CLIENT_EMAIL + GOOGLE_PRIVATE_KEY, or GOOGLE_APPLICATION_CREDENTIALS",
+    },
+  )
+  .refine((e) => e.INTRO_SOFT_LIMIT_SEC < e.INTRO_HARD_LIMIT_SEC, {
+    path: ["INTRO_SOFT_LIMIT_SEC"],
+    message: "must be lower than INTRO_HARD_LIMIT_SEC",
+  });
+
+const parsed = EnvSchema.safeParse(process.env);
+if (!parsed.success) {
+  // Report variable names and rules only, never values.
+  const problems = parsed.error.issues.map((i) => `  - ${i.path.join(".")}: ${i.message}`);
+  throw new Error(`Invalid agent environment:\n${problems.join("\n")}`);
+}
+const env = parsed.data;
+
+export const config = {
+  livekit: {
+    url: env.LIVEKIT_URL,
+    apiKey: env.LIVEKIT_API_KEY,
+    apiSecret: env.LIVEKIT_API_SECRET,
+  },
+  google: {
+    project: env.GOOGLE_VERTEX_PROJECT,
+    location: env.LIVE_VOICE_LOCATION,
+    model: env.LIVE_VOICE_MODEL,
+    voice: env.LIVE_VOICE_NAME,
+    credentialsFile: env.GOOGLE_APPLICATION_CREDENTIALS,
+    clientEmail: env.GOOGLE_CLIENT_EMAIL,
+    privateKey: env.GOOGLE_PRIVATE_KEY,
+  },
+  tavus: {
+    apiKey: env.TAVUS_API_KEY,
+    faceId: env.TAVUS_FACE_ID,
+    palId: env.TAVUS_PAL_ID,
+  },
+  timings: {
+    introSoftLimitSec: env.INTRO_SOFT_LIMIT_SEC,
+    introHardLimitSec: env.INTRO_HARD_LIMIT_SEC,
+    experienceLimitSec: env.EXPERIENCE_LIMIT_SEC,
+  },
+} as const;
+
+export type AgentConfig = typeof config;

@@ -1,0 +1,10 @@
+{
+  "name": "@jobnova/shared",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Constants and types shared by the Next.js app and the LiveKit agent worker.",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}
