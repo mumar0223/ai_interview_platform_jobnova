@@ -1,19 +1,21 @@
-import { AGENT_NAME, CandidateProfileSchema } from "@jobnova/shared";
+import { AGENT_NAME, CandidateProfileSchema, type DispatchMetadata } from "@jobnova/shared";
 import { AccessToken, RoomAgentDispatch, RoomConfiguration } from "livekit-server-sdk";
+import { checkRole } from "@/lib/role-check";
 
 export type ConnectionDetails = {
   serverUrl: string;
   roomName: string;
   participantName: string;
   participantToken: string;
+  normalizedRole: string;
 };
 
 const noStore = { "Cache-Control": "no-store" };
 
 /**
- * Creates a fresh interview room and a token for the candidate. The token's room
- * configuration dispatches the interviewer agent with the candidate profile as metadata,
- * so the agent joins as soon as the candidate connects.
+ * Checks the role is a software engineering role, then creates a fresh interview room and a
+ * token for the candidate. The token's room configuration dispatches the interviewer agent
+ * with the candidate profile as metadata, so the agent joins as soon as the candidate connects.
  */
 export async function POST(request: Request) {
   const { LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET } = process.env;
@@ -35,11 +37,25 @@ export async function POST(request: Request) {
   }
   const candidate = parsed.data;
 
+  const role = await checkRole(candidate.targetRole);
+  if (!role.allowed) {
+    return Response.json(
+      {
+        error: "This mock interview is for software engineering roles only.",
+        fieldErrors: {
+          targetRole: `"${candidate.targetRole}" isn't a software engineering role. This is a coding interview, so try a role like Backend Engineer, SDE II or Android Developer.`,
+        },
+      },
+      { status: 422, headers: noStore },
+    );
+  }
+
+  const metadata: DispatchMetadata = { ...candidate, normalizedRole: role.normalizedRole };
   const roomName = `interview-${crypto.randomUUID()}`;
   const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
     identity: `candidate-${crypto.randomUUID().slice(0, 8)}`,
     name: candidate.name,
-    ttl: "15m",
+    ttl: "40m",
   });
   token.addGrant({
     room: roomName,
@@ -49,7 +65,7 @@ export async function POST(request: Request) {
     canPublishData: true,
   });
   token.roomConfig = new RoomConfiguration({
-    agents: [new RoomAgentDispatch({ agentName: AGENT_NAME, metadata: JSON.stringify(candidate) })],
+    agents: [new RoomAgentDispatch({ agentName: AGENT_NAME, metadata: JSON.stringify(metadata) })],
   });
 
   const details: ConnectionDetails = {
@@ -57,6 +73,7 @@ export async function POST(request: Request) {
     roomName,
     participantName: candidate.name,
     participantToken: await token.toJwt(),
+    normalizedRole: role.normalizedRole,
   };
   return Response.json(details, { headers: noStore });
 }

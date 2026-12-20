@@ -1,23 +1,22 @@
 "use client";
 
-import { type CandidateProfile, SENIORITY_LEVELS, type Seniority } from "@jobnova/shared";
-import { ArrowRight, Briefcase, ChevronDown, Clock, Headphones, MessageSquareText, Video } from "lucide-react";
+import {
+  type CandidateProfile,
+  PACE_OPTIONS,
+  SENIORITY_LEVELS,
+  type Seniority,
+} from "@jobnova/shared";
+import { ArrowRight, Code2, Headphones, MessagesSquare, ScanFace, Terminal, UserRound } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { OptionMenu } from "./option-menu";
 
 type Props = {
   busy: boolean;
@@ -26,54 +25,62 @@ type Props = {
   onSubmit: (profile: CandidateProfile) => void;
 };
 
-const HIGHLIGHTS = [
-  { icon: Video, title: "Talking avatar", text: "A real-time interviewer that listens and replies by voice." },
-  { icon: MessageSquareText, title: "Two stages", text: "Self-introduction first, then a deep dive on your past experience." },
-  { icon: Clock, title: "About 10 minutes", text: "Interrupt any time, just like a real conversation." },
+const ROUNDS = [
+  { icon: UserRound, title: "Introduction", text: "A quick hello: who you are and what you work on.", time: "2 min" },
+  { icon: MessagesSquare, title: "Round 1 · Past experience", text: "A deep dive on projects you've built.", time: "5 min" },
+  { icon: Terminal, title: "Round 2 · Technical concepts", text: "Fundamentals and design questions for your role.", time: "5 min" },
+  { icon: Code2, title: "Round 3 · Live coding", text: "Solve a LeetCode problem while sharing your screen.", time: "10 min" },
 ];
 
 export function SetupForm({ busy, error, fieldErrors, onSubmit }: Props) {
   const [name, setName] = useState("");
   const [targetRole, setTargetRole] = useState("");
   const [seniority, setSeniority] = useState<Seniority | undefined>();
+  const [pace, setPace] = useState<keyof typeof PACE_OPTIONS>("standard");
   const [resume, setResume] = useState("");
 
   function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    onSubmit({ name, targetRole, seniority, resume: resume || undefined });
+    onSubmit({ name, targetRole, seniority, pace, resume: resume || undefined });
   }
 
   return (
     <div className="grid flex-1 items-center gap-10 lg:grid-cols-[1fr_440px] lg:gap-16">
       <section className="flex flex-col gap-6">
         <Badge variant="outline" className="w-fit gap-1.5">
-          <Briefcase /> AI mock interview
+          <Code2 /> Mock coding interview
         </Badge>
         <div className="flex flex-col gap-3">
           <h1 className="text-4xl font-semibold tracking-tight text-balance sm:text-5xl">
-            Practice your next interview, out loud.
+            Practice your next coding interview, out loud.
           </h1>
           <p className="max-w-xl text-lg text-muted-foreground text-pretty">
-            Talk with an AI interviewer that responds in real time, follows up on what you say, and keeps the
-            conversation moving.
+            A video call with an AI interviewer that listens, sees your camera and screen, follows up on what you
+            say, and keeps the clock running like the real thing.
           </p>
         </div>
-        <ul className="grid gap-4 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3">
-          {HIGHLIGHTS.map(({ icon: Icon, title, text }) => (
+        <ol className="grid gap-3 sm:grid-cols-2">
+          {ROUNDS.map(({ icon: Icon, title, text, time }) => (
             <li key={title} className="flex flex-col gap-1.5 rounded-xl border bg-card p-4">
-              <Icon className="size-4 text-muted-foreground" />
+              <div className="flex items-center justify-between">
+                <Icon className="size-4 text-muted-foreground" />
+                <span className="font-mono text-xs text-muted-foreground">{time}</span>
+              </div>
               <span className="text-sm font-medium">{title}</span>
               <span className="text-sm text-muted-foreground">{text}</span>
             </li>
           ))}
-        </ul>
+        </ol>
+        <p className="flex items-center gap-2 text-sm text-muted-foreground">
+          <ScanFace className="size-4" /> Your camera stays on throughout, and you&apos;ll share your screen in Round 3.
+        </p>
       </section>
 
       <Card>
         <form onSubmit={handleSubmit} className="flex flex-col gap-6">
           <CardHeader>
             <CardTitle>Set up your interview</CardTitle>
-            <CardDescription>The interviewer uses this to tailor its questions.</CardDescription>
+            <CardDescription>For software engineering roles. The interviewer tailors questions to you.</CardDescription>
           </CardHeader>
           <CardContent>
             <FieldGroup>
@@ -106,28 +113,16 @@ export function SetupForm({ busy, error, fieldErrors, onSubmit }: Props) {
                 <FieldError>{fieldErrors.targetRole}</FieldError>
               </Field>
 
-              <Field>
-                <FieldLabel>Experience level</FieldLabel>
-                <DropdownMenu>
-                  <DropdownMenuTrigger
-                    render={<Button variant="outline" className="w-full justify-between font-normal" />}
-                  >
-                    <span className={seniority ? undefined : "text-muted-foreground"}>
-                      {seniority ? SENIORITY_LEVELS[seniority] : "Select a level"}
-                    </span>
-                    <ChevronDown className="text-muted-foreground" />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="start" className="w-(--anchor-width)">
-                    <DropdownMenuRadioGroup value={seniority ?? ""} onValueChange={(v) => setSeniority(v as Seniority)}>
-                      {Object.entries(SENIORITY_LEVELS).map(([value, label]) => (
-                        <DropdownMenuRadioItem key={value} value={value}>
-                          {label}
-                        </DropdownMenuRadioItem>
-                      ))}
-                    </DropdownMenuRadioGroup>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </Field>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel>Experience level</FieldLabel>
+                  <OptionMenu options={SENIORITY_LEVELS} value={seniority} onChange={setSeniority} placeholder="Select a level" />
+                </Field>
+                <Field>
+                  <FieldLabel>Length</FieldLabel>
+                  <OptionMenu options={PACE_OPTIONS} value={pace} onChange={setPace} placeholder="Select a length" />
+                </Field>
+              </div>
 
               <Field data-invalid={Boolean(fieldErrors.resume) || undefined}>
                 <FieldLabel htmlFor="resume">Resume highlights</FieldLabel>
@@ -153,7 +148,7 @@ export function SetupForm({ busy, error, fieldErrors, onSubmit }: Props) {
             )}
             <Button type="submit" size="lg" disabled={busy}>
               {busy ? <Spinner /> : null}
-              {busy ? "Starting…" : "Start interview"}
+              {busy ? "Checking your role…" : "Continue"}
               {busy ? null : <ArrowRight data-icon="inline-end" />}
             </Button>
             <p className="flex items-center justify-center gap-1.5 text-xs text-muted-foreground">

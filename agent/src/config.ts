@@ -1,4 +1,3 @@
-import { DEFAULT_TIMINGS } from "@jobnova/shared";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -14,8 +13,6 @@ for (const name of [".env.local", ".env"]) {
 const blankToUndefined = (v: unknown) => (typeof v === "string" && v.trim() === "" ? undefined : v);
 const required = z.string().trim().min(1, "is required");
 const optional = z.preprocess(blankToUndefined, z.string().trim().min(1).optional());
-const seconds = (fallback: number) =>
-  z.preprocess(blankToUndefined, z.coerce.number().int().positive().default(fallback));
 
 const EnvSchema = z
   .object({
@@ -42,9 +39,11 @@ const EnvSchema = z
     // Must be an "echo" pal with LiveKit transport; leave empty to use LiveKit's stock pal.
     TAVUS_PAL_ID: optional,
 
-    INTRO_SOFT_LIMIT_SEC: seconds(DEFAULT_TIMINGS.introSoftLimitSec),
-    INTRO_HARD_LIMIT_SEC: seconds(DEFAULT_TIMINGS.introHardLimitSec),
-    EXPERIENCE_LIMIT_SEC: seconds(DEFAULT_TIMINGS.experienceLimitSec),
+    // Stage lengths: "standard" (~23 min) or "quick" (~10 min, for demos and recordings).
+    // "test" (~3 min) forces short stages for automated tests, overriding the candidate's choice.
+    INTERVIEW_PACE: z.preprocess(blankToUndefined, z.enum(["standard", "quick", "test"]).default("standard")),
+    // Optional LeetCode slug to always use in Round 3 (for demos and tests), e.g. "two-sum".
+    CODING_PROBLEM: optional,
   })
   .refine(
     (e) => e.GOOGLE_APPLICATION_CREDENTIALS || (e.GOOGLE_CLIENT_EMAIL && e.GOOGLE_PRIVATE_KEY),
@@ -57,10 +56,7 @@ const EnvSchema = z
     path: ["TAVUS_API_KEY"],
     message: "is required when AVATAR_ENABLED is true",
   })
-  .refine((e) => e.INTRO_SOFT_LIMIT_SEC < e.INTRO_HARD_LIMIT_SEC, {
-    path: ["INTRO_SOFT_LIMIT_SEC"],
-    message: "must be lower than INTRO_HARD_LIMIT_SEC",
-  });
+;
 
 const parsed = EnvSchema.safeParse(process.env);
 if (!parsed.success) {
@@ -91,11 +87,8 @@ export const config = {
     faceId: env.TAVUS_FACE_ID,
     palId: env.TAVUS_PAL_ID,
   },
-  timings: {
-    introSoftLimitSec: env.INTRO_SOFT_LIMIT_SEC,
-    introHardLimitSec: env.INTRO_HARD_LIMIT_SEC,
-    experienceLimitSec: env.EXPERIENCE_LIMIT_SEC,
-  },
+  pace: env.INTERVIEW_PACE,
+  codingProblem: env.CODING_PROBLEM,
 } as const;
 
 export type AgentConfig = typeof config;

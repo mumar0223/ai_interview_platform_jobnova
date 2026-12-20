@@ -1,0 +1,149 @@
+"use client";
+
+import { ATTRIBUTES, type CodingProblem, type InterviewStage, STAGES } from "@jobnova/shared";
+import { setupTextStream } from "@livekit/components-core";
+import { useRoomContext } from "@livekit/components-react";
+import { type Participant, ParticipantEvent, ParticipantKind, type Room, RoomEvent } from "livekit-client";
+import { useMemo, useSyncExternalStore } from "react";
+
+export type StageMark = { stage: InterviewStage; at: number; durationSec: number };
+export type Segment = { id: string; fromCandidate: boolean; text: string; at: number };
+
+export type Timeline = {
+  stages: StageMark[];
+  ended: boolean;
+  problem: { problem: CodingProblem; at: number } | null;
+  segments: Segment[];
+};
+
+const EMPTY: Timeline = { stages: [], ended: false, problem: null, segments: [] };
+
+/** How far back a candidate segment may be anchored to the moment they started speaking. */
+const SPEECH_ANCHOR_WINDOW_MS = 60_000;
+
+/**
+ * Collects everything the room UI shows over time, stamping each item with the local time it
+ * happened, inside the LiveKit event callbacks.
+ *
+ * Transcript order: LiveKit refreshes a segment's timestamp on every update, and Gemini sends
+ * the candidate's words only when it starts replying, so sorting by that timestamp pushed the
+ * candidate's bubble below the reply. Here each segment keeps the time it first appeared, and a
+ * candidate segment is anchored to when they started speaking.
+ */
+class TimelineStore {
+  #room: Room;
+  #snapshot: Timeline = EMPTY;
+  #listeners = new Set<() => void>();
+  #firstSeen = new Map<string, number>();
+  #speechStarts: number[] = [];
+  #rawSegments: { id: string; fromCandidate: boolean; text: string }[] = [];
+  #teardown: (() => void) | null = null;
+
+  constructor(room: Room) {
+    this.#room = room;
+  }
+
+  subscribe = (listener: () => void) => {
+    this.#listeners.add(listener);
+    if (!this.#teardown) this.#teardown = this.#start();
+    return () => {
+      this.#listeners.delete(listener);
+      if (this.#listeners.size === 0) {
+        this.#teardown?.();
+        this.#teardown = null;
+      }
+    };
+  };
+
+  getSnapshot = () => this.#snapshot;
+  getServerSnapshot = () => EMPTY;
+
+  #start(): () => void {
+    const room = this.#room;
+
+    const onAttributes = (_changed: Record<string, string>, participant: Participant) => this.#readAgent(participant);
+    const onConnected = (participant: Participant) => this.#readAgent(participant);
+    room.on(RoomEvent.ParticipantAttributesChanged, onAttributes);
+    room.on(RoomEvent.ParticipantConnected, onConnected);
+    for (const p of room.remoteParticipants.values()) this.#readAgent(p);
+
+    const onSpeaking = (speaking: boolean) => {
+      if (speaking) {
+        this.#speechStarts.push(Date.now());
+        this.#rebuildSegments();
+      }
+    };
+    room.localParticipant.on(ParticipantEvent.IsSpeakingChanged, onSpeaking);
+
+    const sub = setupTextStream(room, "lk.transcription").subscribe((streams) => {
+      const now = Date.now();
+      this.#rawSegments = streams
+        // Skip empty and punctuation-only segments (Gemini sometimes "says" just "...").
+        .filter((s) => /[\p{L}\p{N}]/u.test(s.text))
+        .map((s) => {
+          const id = s.streamInfo.attributes?.["lk.segment_id"] ?? s.streamInfo.id;
+          if (!this.#firstSeen.has(id)) this.#firstSeen.set(id, now);
+          return { id, fromCandidate: s.participantInfo.identity === room.localParticipant.identity, text: s.text };
+        });
+      this.#rebuildSegments();
+    });
+
+    return () => {
+      room.off(RoomEvent.ParticipantAttributesChanged, onAttributes);
+      room.off(RoomEvent.ParticipantConnected, onConnected);
+      room.localParticipant.off(ParticipantEvent.IsSpeakingChanged, onSpeaking);
+      sub.unsubscribe();
+    };
+  }
+
+  #readAgent(participant: Participant): void {
+    if (participant.kind !== ParticipantKind.AGENT) return;
+    const attrs = participant.attributes;
+    const stage = attrs[ATTRIBUTES.stage];
+    if (!stage) return;
+    const now = Date.now();
+    const prev = this.#snapshot;
+    let next = prev;
+
+    if (stage === "ended") {
+      if (!prev.ended) next = { ...next, ended: true };
+    } else if ((STAGES as readonly string[]).includes(stage) && prev.stages.at(-1)?.stage !== stage) {
+      const durationSec = Number(attrs[ATTRIBUTES.stageDurationSec] ?? 0);
+      next = { ...next, stages: [...prev.stages, { stage: stage as InterviewStage, at: now, durationSec }] };
+    }
+
+    const rawProblem = attrs[ATTRIBUTES.problem];
+    if (rawProblem && !prev.problem) {
+      try {
+        next = { ...next, problem: { problem: JSON.parse(rawProblem) as CodingProblem, at: now } };
+      } catch {
+        // ignore malformed attribute
+      }
+    }
+    if (next !== prev) this.#emit(next);
+  }
+
+  #rebuildSegments(): void {
+    const segments = this.#rawSegments.map((s) => {
+      const seen = this.#firstSeen.get(s.id) ?? Date.now();
+      let at = seen;
+      if (s.fromCandidate) {
+        const start = this.#speechStarts.findLast((t) => t <= seen && seen - t < SPEECH_ANCHOR_WINDOW_MS);
+        if (start !== undefined) at = start;
+      }
+      return { ...s, at };
+    });
+    this.#emit({ ...this.#snapshot, segments });
+  }
+
+  #emit(next: Timeline): void {
+    this.#snapshot = next;
+    for (const l of this.#listeners) l();
+  }
+}
+
+export function useInterviewTimeline(): Timeline {
+  const room = useRoomContext();
+  const store = useMemo(() => new TimelineStore(room), [room]);
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getServerSnapshot);
+}
