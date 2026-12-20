@@ -25,12 +25,18 @@ stay on the worker; the browser only receives a LiveKit token.
 
 ```
 my-app/
-├─ app/             Next.js app (UI, /api/token)
+├─ app/
+│  ├─ page.tsx           setup form -> interview room
+│  └─ api/token/route.ts LiveKit token + interviewer dispatch
+├─ components/interview/ setup form, room (voice visualizer, transcript, controls)
 ├─ agent/           LiveKit Agents worker (@jobnova/agent)
-│  └─ src/
-│     ├─ main.ts         worker entry, registers as "jobnova-interviewer"
-│     ├─ config.ts       loads and validates env vars
-│     └─ google-auth.ts  service-account env vars -> Vertex credentials
+│  ├─ src/
+│  │  ├─ main.ts            worker entry: Gemini Live session per interview
+│  │  ├─ prompts.ts         interviewer persona and voice rules
+│  │  ├─ session-logging.ts reply timing + debug transcripts
+│  │  ├─ config.ts          loads and validates env vars
+│  │  └─ google-auth.ts     service-account env vars -> Vertex credentials
+│  └─ scripts/smoke-test.ts end-to-end voice test over real WebRTC
 ├─ shared/          constants and types used by both (@jobnova/shared)
 └─ .env.example     every variable the app and agent need
 ```
@@ -53,13 +59,33 @@ npm run dev             # starts the web app (http://localhost:3000) and the age
 | `npm run lint` | Lints the web app |
 | `npm run build` / `npm run start:agent` | Production web build / production agent worker |
 
+### End-to-end voice test
+
+With the web app and agent running, the smoke test joins a room as a candidate over real
+WebRTC, plays a recorded self-introduction, interrupts the interviewer mid-reply, and prints
+latencies measured from the candidate's side:
+
+```bash
+npm run smoke -w @jobnova/agent -- --intro intro.pcm --interrupt interrupt.pcm
+```
+
+Both files are raw PCM, 16 kHz mono 16-bit. Measured with `gemini-3.8-live` in `asia-south1`
+and LiveKit Cloud India South:
+
+| Measure | Result |
+|---|---|
+| Candidate stops speaking -> interviewer starts replying | 1.7–2.6 s (one outlier at 4.5 s) |
+| Candidate interrupts -> interviewer goes quiet | 1.0–1.9 s (one outlier at 3.3 s) |
+
+The reply latency includes Gemini's own wait to decide the candidate has finished.
+
 The Vertex service account needs only the **Vertex AI User** role. `asia-south1` (Mumbai)
 measured fastest for `gemini-3.8-live`; set `LIVE_VOICE_LOCATION` to change it.
 
 ## Status
 
 - [x] Phase 0: project setup, agent worker registers with LiveKit
-- [ ] Phase 1: voice loop with Gemini Live
+- [x] Phase 1: voice loop with Gemini Live
 - [ ] Phase 2: Tavus avatar
 - [ ] Phase 3: two interview stages, handoff and timer fallback
 - [ ] Phase 4: interruption and latency tuning
