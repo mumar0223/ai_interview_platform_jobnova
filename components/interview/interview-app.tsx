@@ -2,10 +2,12 @@
 
 import type { CandidateProfile } from "@jobnova/shared";
 import { LiveKitRoom, RoomAudioRenderer } from "@livekit/components-react";
+import { useRouter } from "next/navigation";
 import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import type { ConnectionDetails } from "@/app/api/token/route";
-import { InterviewComplete } from "./interview-complete";
+import { Spinner } from "@/components/ui/spinner";
+import { InterviewRecorder } from "./interview-recorder";
 import { InterviewRoom } from "./interview-room";
 import { type JoinChoices, PreJoin } from "./prejoin";
 import { SetupForm } from "./setup-form";
@@ -14,11 +16,12 @@ type TokenError = { error?: string; fieldErrors?: Record<string, string> };
 
 type Step =
   | { name: "setup" }
-  | { name: "prejoin"; details: ConnectionDetails }
-  | { name: "room"; details: ConnectionDetails; choices: JoinChoices }
-  | { name: "done"; details: ConnectionDetails; finished: boolean };
+  | { name: "prejoin"; details: ConnectionDetails; profile: CandidateProfile }
+  | { name: "room"; details: ConnectionDetails; choices: JoinChoices; recorder: InterviewRecorder }
+  | { name: "leaving" };
 
 export function InterviewApp() {
+  const router = useRouter();
   const [step, setStep] = useState<Step>({ name: "setup" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,7 +44,7 @@ export function InterviewApp() {
         setFieldErrors(body.fieldErrors ?? {});
         return;
       }
-      setStep({ name: "prejoin", details: body });
+      setStep({ name: "prejoin", details: body, profile });
     } catch {
       setError("Couldn't reach the server. Check your connection and try again.");
     } finally {
@@ -64,22 +67,31 @@ export function InterviewApp() {
         onBack={() => setStep({ name: "setup" })}
         onJoin={(choices) => {
           finishedRef.current = false;
-          setStep({ name: "room", details: step.details, choices });
+          const { profile, details } = step;
+          // Saved in this browser for the report. The resume is deliberately left out.
+          const recorder = new InterviewRecorder(crypto.randomUUID(), {
+            name: profile.name,
+            targetRole: profile.targetRole,
+            normalizedRole: details.normalizedRole,
+            seniority: profile.seniority,
+            pace: profile.pace,
+            style: profile.style,
+          });
+          void recorder.start();
+          setStep({ name: "room", details, choices, recorder });
         }}
       />
     );
   }
-  if (step.name === "done") {
+  if (step.name === "leaving") {
     return (
-      <InterviewComplete
-        name={step.details.participantName}
-        finished={step.finished}
-        onRestart={() => setStep({ name: "setup" })}
-      />
+      <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
+        <Spinner /> Preparing your report…
+      </div>
     );
   }
 
-  const { details, choices } = step;
+  const { details, choices, recorder } = step;
   return (
     <LiveKitRoom
       serverUrl={details.serverUrl}
@@ -87,16 +99,20 @@ export function InterviewApp() {
       connect
       audio={choices.audioEnabled ? { deviceId: choices.audioDeviceId } : false}
       video={choices.videoEnabled ? { deviceId: choices.videoDeviceId } : false}
-      onDisconnected={() => setStep({ name: "done", details, finished: finishedRef.current })}
+      onDisconnected={() => {
+        setStep({ name: "leaving" });
+        void recorder.finish(finishedRef.current ? "finished" : "left").then(() => router.push(`/reports/${recorder.id}`));
+      }}
       onMediaDeviceFailure={() =>
         toast.error("Camera or microphone unavailable", {
           description: "Allow access in your browser, then turn it back on.",
         })
       }
       onError={(e) => toast.error("Connection problem", { description: e.message })}
-      className="flex flex-1 flex-col"
+      // The call takes the whole window, over the site header, like a video-call app.
+      className="fixed inset-0 z-50 flex flex-col bg-background"
     >
-      <InterviewRoom onEnded={onEnded} />
+      <InterviewRoom onEnded={onEnded} recorder={recorder} />
       <RoomAudioRenderer />
     </LiveKitRoom>
   );

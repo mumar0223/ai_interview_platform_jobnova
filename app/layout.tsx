@@ -25,7 +25,8 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     // next-themes sets the theme class before hydration, so React would warn about it.
     <html lang="en" suppressHydrationWarning className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}>
-      <body className="flex min-h-full flex-col">
+      {/* The window never scrolls: the header stays put and each page scrolls inside its own area. */}
+      <body className="flex h-dvh flex-col overflow-hidden print:h-auto print:overflow-visible">
         <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
           <TooltipProvider>
             <SiteHeader />

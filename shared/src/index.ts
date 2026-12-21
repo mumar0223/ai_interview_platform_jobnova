@@ -78,9 +78,32 @@ export const REVIEW_VERDICTS = {
 } as const;
 export type ReviewVerdict = keyof typeof REVIEW_VERDICTS;
 
+const ReviewIssueSchema = z.object({
+  kind: z.enum(["bug", "edge_case", "performance", "style"]),
+  detail: z.string().max(400),
+  location: z.string().max(200).default(""),
+});
+
+/** The code reviewer's full answer (Gemini Flash in the agent). */
+export const CodeReviewSchema = z.object({
+  verdict: z.enum(["correct", "partially_correct", "incorrect", "incomplete", "not_code"]),
+  language: z.string().max(40).default("unknown"),
+  summary: z.string().max(600),
+  issues: z.array(ReviewIssueSchema).max(8).default([]),
+  failingInput: z.string().max(300).default(""),
+  expectedOutput: z.string().max(200).default(""),
+  actualOutput: z.string().max(200).default(""),
+  timeComplexity: z.string().max(60),
+  spaceComplexity: z.string().max(60),
+  optimal: z.boolean(),
+  optimalApproach: z.string().max(300).default(""),
+  followUpQuestion: z.string().max(300),
+});
+export type CodeReview = z.infer<typeof CodeReviewSchema>;
+
 /**
- * What the candidate sees about a review during the interview: the verdict, complexity and
- * how many issues were found. The details stay with the interviewer (and the final report).
+ * Review status sent to the candidate's browser. During the interview the chat shows only the
+ * verdict, complexity and issue count; the full review is saved for the final report.
  */
 export type CodeReviewUpdate =
   | { id: string; status: "reviewing" }
@@ -93,7 +116,151 @@ export type CodeReviewUpdate =
       timeComplexity: string;
       spaceComplexity: string;
       issueCount: number;
+      review: CodeReview;
     };
+
+// ---- Grading ------------------------------------------------------------------------------
+
+/** The parts of the interview that get a score. The wrap-up doesn't. */
+export const GRADED_STAGES = ["intro", "experience", "technical", "coding"] as const;
+export type GradedStage = (typeof GRADED_STAGES)[number];
+
+/** How much each round counts toward the overall score. */
+export const ROUND_WEIGHTS: Record<GradedStage, number> = {
+  intro: 0.1,
+  experience: 0.25,
+  technical: 0.3,
+  coding: 0.35,
+};
+
+export const REPORT_VERDICTS = {
+  ready: "Ready to interview",
+  almost: "Almost there",
+  practice: "Needs more practice",
+  incomplete: "Incomplete interview",
+} as const;
+export type ReportVerdict = keyof typeof REPORT_VERDICTS;
+
+/** Overall score out of 100: the weighted average of the rounds that were reached. */
+export function overallScore(scores: Partial<Record<GradedStage, number>>): number {
+  let total = 0;
+  let weight = 0;
+  for (const stage of GRADED_STAGES) {
+    const score = scores[stage];
+    if (score === undefined) continue;
+    total += score * ROUND_WEIGHTS[stage];
+    weight += ROUND_WEIGHTS[stage];
+  }
+  return weight ? Math.round((total / weight) * 10) : 0;
+}
+
+export function reportVerdict(score: number, complete: boolean): ReportVerdict {
+  if (!complete) return "incomplete";
+  if (score >= 80) return "ready";
+  if (score >= 60) return "almost";
+  return "practice";
+}
+
+// Model output is trimmed and clamped rather than rejected: one bullet too many isn't worth a retry.
+const text = (max: number) => z.string().transform((s) => s.trim().slice(0, max));
+const list = (count: number, max = 300) =>
+  z.array(z.string()).transform((items) => items.map((s) => s.trim().slice(0, max)).filter(Boolean).slice(0, count));
+const bullets = list(4);
+const score10 = z.number().transform((n) => Math.min(10, Math.max(0, Math.round(n))));
+
+/** Quick notes on one round (cheap lite model, right after the round ends). */
+export const RoundNotesSchema = z.object({
+  score: score10,
+  summary: text(600),
+  strengths: bullets,
+  improvements: bullets,
+  /** Short verbatim quotes from the candidate that back up the score. */
+  evidence: list(4),
+});
+export type RoundNotes = z.infer<typeof RoundNotesSchema>;
+
+/** The detailed final report (Gemini Flash, after the interview). */
+export const FinalReportSchema = z.object({
+  headline: text(300),
+  rounds: z
+    .array(
+      z.object({
+        stage: z.enum(GRADED_STAGES),
+        score: score10,
+        summary: text(800),
+        strengths: bullets,
+        improvements: bullets,
+      }),
+    )
+    .transform((rounds) => rounds.slice(0, 4)),
+  communication: text(800),
+  coding: text(1200),
+  topStrengths: list(3),
+  topImprovements: list(3),
+  nextSteps: list(4),
+});
+export type FinalReport = z.infer<typeof FinalReportSchema>;
+
+/** One transcript line as sent for grading. */
+export const TranscriptLineSchema = z.object({
+  speaker: z.enum(["candidate", "interviewer"]),
+  text: z.string().max(4000),
+});
+export type TranscriptLine = z.infer<typeof TranscriptLineSchema>;
+
+const SubmissionForGradingSchema = z.object({
+  code: z.string().max(8000),
+  review: CodeReviewSchema.optional(),
+});
+
+/** Saved profile: what the report needs about the candidate (never the resume). */
+export const SavedProfileSchema = z.object({
+  name: z.string().max(80),
+  targetRole: z.string().max(120),
+  normalizedRole: z.string().max(120),
+  seniority: z.enum(["entry", "mid", "senior", "lead"]).optional(),
+  pace: z.enum(["standard", "quick"]).optional(),
+  style: z.enum(["friendly", "neutral", "tough"]).optional(),
+});
+export type SavedProfile = z.infer<typeof SavedProfileSchema>;
+
+const ProblemSchema = z.object({
+  id: z.number(),
+  slug: z.string().max(120),
+  title: z.string().max(200),
+  difficulty: z.enum(["Easy", "Medium", "Hard"]),
+  url: z.string().max(300),
+  topics: z.array(z.string().max(60)).max(10),
+});
+
+export const RoundGradeRequestSchema = z.object({
+  stage: z.enum(GRADED_STAGES),
+  profile: SavedProfileSchema,
+  /** Seconds the round lasted, and how long it was planned to last. */
+  elapsedSec: z.number().min(0).max(3600),
+  plannedSec: z.number().min(0).max(3600),
+  transcript: z.array(TranscriptLineSchema).max(300),
+  problem: ProblemSchema.optional(),
+  submissions: z.array(SubmissionForGradingSchema).max(10).default([]),
+});
+export type RoundGradeRequest = z.infer<typeof RoundGradeRequestSchema>;
+
+export const ReportRequestSchema = z.object({
+  profile: SavedProfileSchema,
+  endedEarly: z.boolean(),
+  rounds: z
+    .array(
+      z.object({
+        stage: z.enum(GRADED_STAGES),
+        notes: RoundNotesSchema.optional(),
+        transcript: z.array(TranscriptLineSchema).max(300),
+      }),
+    )
+    .max(4),
+  problem: ProblemSchema.optional(),
+  submissions: z.array(SubmissionForGradingSchema).max(10).default([]),
+});
+export type ReportRequest = z.infer<typeof ReportRequestSchema>;
 
 /** How the interviewer comes across. */
 export const INTERVIEWER_STYLES = {

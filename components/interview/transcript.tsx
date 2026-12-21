@@ -3,7 +3,7 @@
 import { type CodingProblem, STAGE_INFO, SUBMISSION_ID_ATTRIBUTE, TOPICS } from "@jobnova/shared";
 import { useRoomContext } from "@livekit/components-react";
 import { MessageSquareText } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -19,9 +19,18 @@ type Item =
   | { kind: "problem"; id: string; at: number; problem: CodingProblem };
 
 /** Live transcript plus interview events (round dividers, the coding problem, submitted code), in time order. */
-export function Transcript({ timeline, codingActive }: { timeline: Timeline; codingActive: boolean }) {
+export function Transcript({
+  timeline,
+  codingActive,
+  submissions,
+  onSubmitted,
+}: {
+  timeline: Timeline;
+  codingActive: boolean;
+  submissions: Submission[];
+  onSubmitted: (submission: Submission) => void;
+}) {
   const room = useRoomContext();
-  const [submissions, setSubmissions] = useState<Submission[]>([]);
   const endRef = useRef<HTMLDivElement>(null);
 
   const items = useMemo<Item[]>(() => {
@@ -55,7 +64,7 @@ export function Transcript({ timeline, codingActive }: { timeline: Timeline; cod
         topic: TOPICS.codeSubmission,
         attributes: { [SUBMISSION_ID_ATTRIBUTE]: id },
       });
-      setSubmissions((prev) => [...prev, { id, at: Date.now(), code }]);
+      onSubmitted({ id, at: Date.now(), code });
       return true;
     } catch {
       toast.error("Couldn't submit your code", { description: "Check your connection and try again." });
@@ -64,7 +73,7 @@ export function Transcript({ timeline, codingActive }: { timeline: Timeline; cod
   }
 
   return (
-    <Card className="flex max-h-[75svh] min-h-96 flex-col gap-0 py-0 lg:sticky lg:top-20 lg:h-[calc(100svh-7rem)] lg:max-h-none">
+    <Card className="flex h-[42dvh] shrink-0 flex-col gap-0 py-0 lg:h-auto lg:w-[380px] xl:w-[420px]">
       <CardHeader className="border-b py-4">
         <CardTitle className="text-sm">Transcript</CardTitle>
       </CardHeader>

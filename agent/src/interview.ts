@@ -254,6 +254,8 @@ export class InterviewController {
       timeComplexity: review.timeComplexity,
       spaceComplexity: review.spaceComplexity,
       issueCount: review.issues.filter((i) => i.kind !== "style").length,
+      // Saved in the browser for the final report; the chat only shows the summary above.
+      review,
     });
     if (!this.#stillCoding()) return; // time ran out meanwhile: the notes are kept for the report
 

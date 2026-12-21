@@ -1,30 +1,9 @@
-import { type CodingProblem, REVIEW_VERDICTS } from "@jobnova/shared";
+import { type CodeReview, CodeReviewSchema, type CodingProblem, REVIEW_VERDICTS } from "@jobnova/shared";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
-import { z } from "zod";
 import type { AgentConfig } from "./config.ts";
 import type { ProblemStatement } from "./leetcode.ts";
 
-const IssueSchema = z.object({
-  kind: z.enum(["bug", "edge_case", "performance", "style"]),
-  detail: z.string().max(400),
-  location: z.string().max(200).default(""),
-});
-
-export const CodeReviewSchema = z.object({
-  verdict: z.enum(Object.keys(REVIEW_VERDICTS) as [keyof typeof REVIEW_VERDICTS, ...(keyof typeof REVIEW_VERDICTS)[]]),
-  language: z.string().max(40).default("unknown"),
-  summary: z.string().max(600),
-  issues: z.array(IssueSchema).max(8).default([]),
-  failingInput: z.string().max(300).default(""),
-  expectedOutput: z.string().max(200).default(""),
-  actualOutput: z.string().max(200).default(""),
-  timeComplexity: z.string().max(60),
-  spaceComplexity: z.string().max(60),
-  optimal: z.boolean(),
-  optimalApproach: z.string().max(300).default(""),
-  followUpQuestion: z.string().max(300),
-});
-export type CodeReview = z.infer<typeof CodeReviewSchema>;
+export type { CodeReview };
 
 /** The reviewer's answer format, enforced by Gemini's structured output. */
 const RESPONSE_SCHEMA = {

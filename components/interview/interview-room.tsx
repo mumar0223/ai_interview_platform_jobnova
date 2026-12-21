@@ -9,16 +9,19 @@ import {
   VideoTrack,
 } from "@livekit/components-react";
 import { Track } from "livekit-client";
-import { CameraOff, MonitorUp, MonitorX, PhoneOff } from "lucide-react";
-import { useEffect } from "react";
+import { AudioLines, CameraOff, MonitorUp, MonitorX, PhoneOff } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import type { Submission } from "./code-submission";
 import { DeviceToggle } from "./device-toggle";
+import type { InterviewRecorder } from "./interview-recorder";
 import { useInterviewTimeline } from "./interview-timeline";
-import { StageTracker } from "./stage-tracker";
+import { StageProgress, StageTracker } from "./stage-tracker";
 import { Transcript } from "./transcript";
 
 const STATE_LABEL: Record<string, string> = {
@@ -33,10 +36,16 @@ const STATE_LABEL: Record<string, string> = {
   failed: "Couldn't join",
 };
 
-export function InterviewRoom({ onEnded }: { onEnded: () => void }) {
+/**
+ * The call, filling the window like a video-call app: the interviewer's video with the app name,
+ * stage and timer on top and the controls along the bottom, and the transcript beside it. The
+ * page itself never scrolls; only the transcript does.
+ */
+export function InterviewRoom({ onEnded, recorder }: { onEnded: () => void; recorder: InterviewRecorder }) {
   const room = useRoomContext();
   const { state, audioTrack, videoTrack } = useVoiceAssistant();
   const timeline = useInterviewTimeline();
+  const [submissions, setSubmissions] = useState<Submission[]>([]);
   const current = timeline.stages.at(-1);
   const live = state === "listening" || state === "thinking" || state === "speaking";
   const coding = current?.stage === "coding";
@@ -45,50 +54,74 @@ export function InterviewRoom({ onEnded }: { onEnded: () => void }) {
     if (timeline.ended) onEnded();
   }, [timeline.ended, onEnded]);
 
+  useEffect(() => {
+    recorder.update(timeline, submissions);
+  }, [recorder, timeline, submissions]);
+
   return (
-    <div className="grid flex-1 gap-4 lg:grid-cols-[minmax(0,1fr)_380px]">
-      <div className="flex min-w-0 flex-col gap-4">
-        <section className="relative aspect-video w-full overflow-hidden rounded-xl border bg-muted">
-          {videoTrack ? (
-            <VideoTrack trackRef={videoTrack} className="size-full object-cover" />
-          ) : (
-            <div className="flex size-full flex-col items-center justify-center gap-4">
-              {live ? (
-                <BarVisualizer state={state} trackRef={audioTrack} barCount={7} className="interviewer-bars h-24" />
-              ) : (
-                <Spinner className="size-6 text-muted-foreground" />
-              )}
-              <p className="text-sm text-muted-foreground">{live ? "Voice only" : "Your interviewer is joining…"}</p>
-            </div>
-          )}
+    <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 lg:flex-row">
+      <section className="relative min-h-0 flex-1 overflow-hidden rounded-2xl border bg-muted">
+        {videoTrack ? (
+          <VideoTrack trackRef={videoTrack} className="absolute inset-0 size-full object-cover" />
+        ) : (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-4">
+            {live ? (
+              <BarVisualizer state={state} trackRef={audioTrack} barCount={7} className="interviewer-bars h-24" />
+            ) : (
+              <Spinner className="size-6 text-muted-foreground" />
+            )}
+            <p className="text-sm text-muted-foreground">{live ? "Voice only" : "Your interviewer is joining…"}</p>
+          </div>
+        )}
 
-          <Badge variant="secondary" className="absolute top-3 left-3 gap-1.5 bg-background/80 backdrop-blur" aria-live="polite">
-            <span
-              className={cn(
-                "size-1.5 rounded-full",
-                state === "speaking" ? "animate-pulse bg-foreground" : live ? "bg-foreground/60" : "bg-muted-foreground/40",
-              )}
-            />
-            {STATE_LABEL[state] ?? state}
-          </Badge>
+        <StageProgress startedAt={current?.at ?? null} durationSec={current?.durationSec ?? 0} />
 
-          <SelfView />
-        </section>
-
-        <StageTracker stage={current?.stage ?? null} startedAt={current?.at ?? null} durationSec={current?.durationSec ?? 0} />
-
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          <DeviceToggle device="microphone" />
-          <DeviceToggle device="camera" />
-          <ScreenShareButton enabled={coding} />
-          <Button variant="destructive" size="lg" onClick={() => room.disconnect()}>
-            <PhoneOff data-icon="inline-start" />
-            End interview
-          </Button>
+        {/* Top: app name and interviewer state, stage and timer. */}
+        <div className="absolute inset-x-3 top-3 flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="flex items-center gap-2 rounded-full border bg-background/80 py-1 pr-3 pl-1 shadow-sm backdrop-blur">
+              <span className="flex size-6 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                <AudioLines className="size-3.5" />
+              </span>
+              <span className="text-sm font-semibold tracking-tight">Jobnova</span>
+            </span>
+            <Badge variant="secondary" className="hidden gap-1.5 bg-background/80 backdrop-blur sm:inline-flex" aria-live="polite">
+              <span
+                className={cn(
+                  "size-1.5 rounded-full",
+                  state === "speaking" ? "animate-pulse bg-foreground" : live ? "bg-foreground/60" : "bg-muted-foreground/40",
+                )}
+              />
+              {STATE_LABEL[state] ?? state}
+            </Badge>
+          </div>
+          <StageTracker stage={current?.stage ?? null} startedAt={current?.at ?? null} durationSec={current?.durationSec ?? 0} />
         </div>
-      </div>
 
-      <Transcript timeline={timeline} codingActive={coding} />
+        <SelfView />
+
+        {/* Bottom: call controls. */}
+        <div className="absolute inset-x-0 bottom-3 flex justify-center px-3">
+          <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border bg-background/85 p-2 shadow-lg backdrop-blur">
+            <DeviceToggle device="microphone" />
+            <DeviceToggle device="camera" />
+            <ScreenShareButton enabled={coding} />
+            <ThemeToggle />
+            <Button variant="destructive" size="lg" onClick={() => room.disconnect()}>
+              <PhoneOff data-icon="inline-start" />
+              <span className="hidden sm:inline">End interview</span>
+              <span className="sm:hidden">End</span>
+            </Button>
+          </div>
+        </div>
+      </section>
+
+      <Transcript
+        timeline={timeline}
+        codingActive={coding}
+        submissions={submissions}
+        onSubmitted={(s) => setSubmissions((prev) => [...prev, s])}
+      />
     </div>
   );
 }
@@ -99,13 +132,13 @@ function SelfView() {
   const showVideo = cameraTrack && !cameraTrack.isMuted;
 
   return (
-    <div className="absolute right-3 bottom-3 flex flex-col items-end gap-2">
+    <div className="absolute right-3 bottom-20 flex flex-col items-end gap-2 sm:bottom-3">
       {isScreenShareEnabled && (
         <Badge variant="secondary" className="gap-1.5 bg-background/80 backdrop-blur">
           <MonitorUp /> Sharing your screen
         </Badge>
       )}
-      <div className="aspect-video w-36 overflow-hidden rounded-lg border bg-background/80 shadow-lg backdrop-blur sm:w-48">
+      <div className="aspect-video w-28 overflow-hidden rounded-lg border bg-background/80 shadow-lg backdrop-blur sm:w-44">
         {showVideo ? (
           <VideoTrack
             trackRef={{ participant: localParticipant, publication: cameraTrack, source: Track.Source.Camera }}
@@ -131,7 +164,7 @@ function ScreenShareButton({ enabled }: { enabled: boolean }) {
       onClick={() => void toggle()}
     >
       {sharing ? <MonitorX data-icon="inline-start" /> : <MonitorUp data-icon="inline-start" />}
-      {sharing ? "Stop sharing" : "Share screen"}
+      <span className="hidden sm:inline">{sharing ? "Stop sharing" : "Share screen"}</span>
     </Button>
   );
   if (enabled) return button;

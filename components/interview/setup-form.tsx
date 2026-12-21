@@ -8,7 +8,8 @@ import {
   SENIORITY_LEVELS,
   type Seniority,
 } from "@jobnova/shared";
-import { ArrowRight, Code2, Headphones, MessagesSquare, ScanFace, Terminal, UserRound } from "lucide-react";
+import { ArrowRight, Code2, Headphones, History, MessagesSquare, ScanFace, Terminal, UserRound } from "lucide-react";
+import Link from "next/link";
 import { type FormEvent, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -77,6 +78,9 @@ export function SetupForm({ busy, error, fieldErrors, onSubmit }: Props) {
         <p className="flex items-center gap-2 text-sm text-muted-foreground">
           <ScanFace className="size-4" /> Your camera stays on throughout, and you&apos;ll share your screen in Round 3.
         </p>
+        <Button nativeButton={false} render={<Link href="/reports" />} variant="outline" className="w-fit">
+          <History data-icon="inline-start" /> Your past interviews and reports
+        </Button>
       </section>
 
       <Card>
