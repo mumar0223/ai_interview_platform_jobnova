@@ -13,27 +13,32 @@ import { type RemoteParticipant, type Room, TrackSource } from "@livekit/rtc-nod
 import { z } from "zod";
 import type { CodeReview, CodeReviewer } from "./code-review.ts";
 import type { AvatarExpressions } from "./expressions.ts";
+import { type AnswerTimeUp, FloorControl } from "./floor.ts";
 import { fetchProblemStatement } from "./leetcode.ts";
 import { pickProblem } from "./problems.ts";
 import {
+  ANSWER_TIME_UP_CUT_IN,
+  DONE_WITHOUT_ANSWER_INSTRUCTIONS,
   FAREWELL_INSTRUCTIONS,
+  HANDOVER_RESULT,
+  NO_ANSWER_INSTRUCTIONS,
   REVIEW_ACK_INSTRUCTIONS,
   REVIEW_FAILED_INSTRUCTIONS,
   type StageContext,
   bridgeInstructions,
+  endInterviewResult,
+  finishStageResult,
   greetingInstructions,
+  languageName,
+  milestoneNote,
   reviewResultInstructions,
   silenceInstructions,
-  softDeadlineNote,
   stageInstructions,
+  timeUpNote,
+  timeUpNowInstructions,
+  turnTimeNote,
 } from "./prompts.ts";
 import { SilenceWatch } from "./silence-watch.ts";
-
-/** A reviewed Round 3 submission (kept for the final report). */
-export type ReviewedSubmission = { code: string; review: CodeReview; at: number; reviewMs: number };
-
-/** Wait at most this long for a pause before telling the candidate what the review found. */
-const REVIEW_PAUSE_WAIT_MS = 30_000;
 
 type Logger = {
   info: (obj: object, msg: string) => void;
@@ -41,6 +46,9 @@ type Logger = {
 };
 
 type Entry = { mode: "start" } | { mode: "tool" } | { mode: "timer"; cutIn: boolean };
+
+/** A reviewed Round 3 submission (kept for the final report). */
+export type ReviewedSubmission = { code: string; review: CodeReview; at: number; reviewMs: number };
 
 /** Fraction of a stage that must pass before the interviewer may end it early by itself. */
 const MIN_STAGE_FRACTION: Record<InterviewStage, number> = {
@@ -50,10 +58,27 @@ const MIN_STAGE_FRACTION: Record<InterviewStage, number> = {
   coding: 0.4,
   wrapup: 0,
 };
-/** The interviewer is told to start wrapping up at this fraction of the stage. */
-const SOFT_DEADLINE_FRACTION = 0.8;
-/** At the hard deadline, wait this long for a natural pause before cutting in. */
-const PAUSE_GRACE_MS = 3000;
+/**
+ * A stage may run this far past its budget so the current exchange can finish (the interviewer
+ * finishes its sentence, the candidate their answer). It's taken from the next stage.
+ */
+const OVERTIME_SEC = 10;
+/** No stage shrinks below this share of its planned length because of earlier overtime. */
+const MIN_BUDGET_FRACTION = 0.6;
+/** Answer time when the interviewer didn't pick one with handOver (null: no limit). */
+const DEFAULT_ANSWER_SEC: Record<InterviewStage, number | null> = {
+  intro: 60,
+  experience: 120,
+  technical: 90,
+  coding: null,
+  wrapup: 60,
+};
+/** At the hard deadline, how long to let the interviewer finish its sentence. */
+const FINISH_SENTENCE_MS = 8000;
+/** At the hard deadline, how long to wait for the candidate to reach a pause before cutting in. */
+const PAUSE_GRACE_MS = 2000;
+/** Wait at most this long for a pause before telling the candidate what the review found. */
+const REVIEW_PAUSE_WAIT_MS = 30_000;
 
 /** One agent per stage (LiveKit multi-agent). All share the same tool objects, so a handoff only
  *  changes instructions and Gemini Live keeps the same session (no reconnect, no audio gap). */
@@ -75,16 +100,15 @@ class StageAgent extends voice.Agent {
 /**
  * Runs the interview: intro, three rounds and a wrap-up, each with a time budget.
  *
- * A stage ends in one of two ways, and a lock makes sure only one of them wins:
- * - the interviewer calls `finishStage` (after a minimum time), which hands off to the next agent;
- * - the stage's hard deadline passes. The controller waits up to 3 s for a pause, then cuts in,
- *   even if the candidate is still talking (their audio is paused for the short transition line
- *   so the interviewer can't be talked over).
- * At 80% of each stage the interviewer is quietly told to wrap up after the current answer.
- * A silence watch makes the interviewer check in when nobody has spoken for a while.
+ * The interviewer drives the interview with three tools: handOver (gives the candidate the floor
+ * and the time to answer), finishStage (moves on) and endInterview (ends it). Each answers right
+ * away and the work happens around it, so the interviewer never waits on a tool. Who may speak is
+ * handled by FloorControl.
  *
- * "The candidate is talking" is LiveKit's user state, driven by Silero VAD on noise-cleaned
- * audio; turns end when LiveKit's turn detector says so (see main.ts).
+ * Time: every answer carries a private note with the seconds left, and the instructions get notes
+ * at 50% and 80%. When the budget runs out the interviewer is told to wrap up; the stage may run up
+ * to 10 s over (taken from the next stage) so the current exchange can finish. Only after that does
+ * the timer move on by itself, letting the interviewer finish its sentence first.
  */
 export class InterviewController {
   readonly #session: voice.AgentSession;
@@ -95,13 +119,14 @@ export class InterviewController {
   readonly #onFinished: () => void;
   readonly #tools: llm.ToolContextLike;
   readonly #forcedProblem: string | undefined;
+  readonly #floor: FloorControl;
 
   #stage: InterviewStage = "intro";
   #stageStartedAt = 0;
   #transitioning = false;
   #ended = false;
   readonly #silence: SilenceWatch;
-  #candidate_participant: RemoteParticipant | null = null;
+  #candidateParticipant: RemoteParticipant | null = null;
   /** True when the interviewer's last words were a question the candidate hasn't answered yet. */
   #awaitingAnswer = false;
   #lastAssistantAt = 0;
@@ -111,8 +136,14 @@ export class InterviewController {
   #summaries: Partial<Record<InterviewStage, string>> = {};
   #highlights: string[] = [];
   #problem?: CodingProblem;
-  /** The soft-deadline note for the current stage, once it has passed. */
+  /** Seconds each stage actually gets: its planned length minus the previous stage's overtime. */
+  #budgets: Partial<Record<InterviewStage, number>> = {};
+  /** Overtime used by the previous stage, to take from the next one. */
+  #debtSec = 0;
+  /** The latest time note kept in the instructions (50%, 80%, time up). */
   #timeNote: string | undefined;
+  /** Said once with the next timing note (e.g. "their answer time ran out"). */
+  #turnNoteExtra: string | undefined;
   readonly #reviewer: CodeReviewer;
   #reviewing = false;
   #submissions: ReviewedSubmission[] = [];
@@ -126,6 +157,7 @@ export class InterviewController {
     logger: Logger;
     onFinished: () => void;
     reviewer: CodeReviewer;
+    floor: { echoTailMs: number };
     /** LeetCode slug to always use in Round 3 (demos and tests). */
     forcedProblem?: string;
   }) {
@@ -137,7 +169,19 @@ export class InterviewController {
     this.#durations = opts.durations;
     this.#logger = opts.logger;
     this.#onFinished = opts.onFinished;
+    // After #candidate: the tool descriptions name the interview language.
     this.#tools = this.#buildTools();
+    this.#floor = new FloorControl({
+      session: this.#session,
+      room: this.#room,
+      logger: this.#logger,
+      echoTailMs: opts.floor.echoTailMs,
+      defaultSeconds: () => DEFAULT_ANSWER_SEC[this.#stage],
+      maxSeconds: () => (this.#stageStartedAt ? Math.max(5, Math.round(this.#secondsLeft() + OVERTIME_SEC)) : null),
+      onAnswerTimeUp: (info) => void this.#onAnswerTimeUp(info),
+      // The question was asked just now (in the turn that called handOver).
+      lastLineWasQuestion: () => this.#awaitingAnswer && Date.now() - this.#lastAssistantAt < 4000,
+    });
     this.#silence = new SilenceWatch({
       session: this.#session,
       logger: this.#logger,
@@ -145,6 +189,8 @@ export class InterviewController {
       isPaused: () => this.#transitioning || this.#ended || this.#stageStartedAt === 0 || this.#reviewing,
       getContext: () => ({ stage: this.#stage, afterQuestion: this.#awaitingAnswer, micMuted: this.#micMuted() }),
       onNudge: (nudge) => {
+        // A check-in isn't a new question: the candidate's answer clock keeps running.
+        this.#floor.keepWindow();
         this.#session.generateReply({ instructions: silenceInstructions(nudge) });
       },
     });
@@ -155,7 +201,6 @@ export class InterviewController {
       if (!text) return;
       if (item.role === "user") {
         this.#awaitingAnswer = false;
-        // Pasted code (typed chat) counts as the candidate doing something.
         this.#silence.reset("candidate message");
       } else if (item.role === "assistant") {
         this.#awaitingAnswer = text.endsWith("?");
@@ -169,13 +214,19 @@ export class InterviewController {
     return this.#stage;
   }
 
+  /** Who may speak; main.ts connects it to the Gemini patch and the candidate's mic. */
+  get floor(): FloorControl {
+    return this.#floor;
+  }
+
   firstAgent(): voice.Agent {
     return this.#buildAgent("intro", { mode: "start" });
   }
 
   /** The candidate, so check-ins can tell when their microphone is muted. */
   watchCandidate(participant: RemoteParticipant): void {
-    this.#candidate_participant = participant;
+    this.#candidateParticipant = participant;
+    this.#floor.watchCandidate(participant);
   }
 
   /** Facial expressions for the Tavus avatar (absent when running voice-only). */
@@ -188,10 +239,38 @@ export class InterviewController {
     return this.#submissions;
   }
 
+  /** The candidate clicked "Done" (or pressed Space). */
+  async candidateDone(): Promise<string> {
+    if (this.#ended) return "ended";
+    const result = await this.#floor.candidateDone();
+    if (result === "nothing_said") {
+      this.#floor.expectLine();
+      this.#session.generateReply({ instructions: DONE_WITHOUT_ANSWER_INSTRUCTIONS });
+    }
+    return result;
+  }
+
+  /** The candidate's browser heard them cut in over the interviewer ("wait, wait"). */
+  candidateBargeIn(): string {
+    if (this.#ended || this.#transitioning) return "ignored";
+    const result = this.#floor.bargeIn();
+    if (result === "ok") this.#logger.info({ stage: this.#stage }, "candidate barged in");
+    return result;
+  }
+
+  /** The private timing note sent with each finished candidate turn (see gemini-turns.ts). */
+  turnNote(): string | null {
+    if (this.#ended || this.#transitioning || !this.#stageStartedAt) return null;
+    const extra = this.#turnNoteExtra;
+    this.#turnNoteExtra = undefined;
+    return turnTimeNote(this.#stage, this.#secondsLeft(), extra);
+  }
+
   dispose(): void {
     this.#ended = true;
     this.#clearTimers();
     this.#silence.dispose();
+    this.#floor.dispose();
   }
 
   // ---- Code review ---------------------------------------------------------------------------
@@ -234,7 +313,7 @@ export class InterviewController {
       await send({ id, status: "failed" });
       await ack;
       if (this.#stillCoding() && (await this.#whenQuiet(REVIEW_PAUSE_WAIT_MS)) && this.#stillCoding()) {
-        await this.#deliver(REVIEW_FAILED_INSTRUCTIONS);
+        await this.#say(REVIEW_FAILED_INSTRUCTIONS);
       }
       this.#silence.reset("review failed");
       return;
@@ -267,18 +346,14 @@ export class InterviewController {
       return;
     }
     this.#expressions?.show(review.verdict === "correct" ? "happiness" : "neutral", "code review");
-    await this.#deliver(reviewResultInstructions(review));
+    await this.#say(reviewResultInstructions(review));
     this.#silence.reset("review delivered");
   }
 
   /** "Got it, let me read through this." Only when nobody is talking. */
   async #acknowledgeSubmission(): Promise<void> {
     if (this.#session.userState === "speaking" || this.#session.agentState !== "listening") return;
-    try {
-      await this.#session.generateReply({ instructions: REVIEW_ACK_INSTRUCTIONS }).waitForPlayout();
-    } catch (error) {
-      this.#logger.warn({ error: error instanceof Error ? error.message : String(error) }, "review acknowledgement failed");
-    }
+    await this.#say(REVIEW_ACK_INSTRUCTIONS, true);
   }
 
   #stillCoding(): boolean {
@@ -317,14 +392,8 @@ export class InterviewController {
     }
   }
 
-  async #refreshInstructions(): Promise<void> {
-    await this.#session.currentAgent.updateInstructions(
-      stageInstructions(this.#stage, this.#context(this.#stage), this.#timeNote),
-    );
-  }
-
   #micMuted(): boolean {
-    const p = this.#candidate_participant;
+    const p = this.#candidateParticipant;
     if (!p) return false;
     for (const pub of p.trackPublications.values()) {
       if (pub.source === TrackSource.SOURCE_MICROPHONE) return pub.muted === true;
@@ -332,13 +401,30 @@ export class InterviewController {
     return true; // no microphone track at all
   }
 
-  // ---- Tools -------------------------------------------------------------------------------
+  // ---- Tools ---------------------------------------------------------------------------------
 
   #buildTools(): llm.ToolContextLike {
+    const handOver = llm.tool({
+      description:
+        "Call as the last thing in every turn where you ask the candidate something, after the question. Lets them answer without being interrupted. answerSeconds is how long they get: about 30 for a short answer, 60 to 90 to explain a concept, 120 to 180 for a project story or a design, 0 for no limit (only when asking them to start coding). Say nothing after calling it.",
+      parameters: z.object({
+        answerSeconds: z.number().describe("Seconds the candidate has to answer, or 0 for no limit."),
+      }),
+      execute: async ({ answerSeconds }) => {
+        const seconds = Math.round(answerSeconds);
+        this.#floor.setNextAnswerWindow(seconds <= 0 ? null : Math.min(180, Math.max(15, seconds)));
+        this.#logger.info({ answerSeconds: seconds }, "interviewer handed over");
+        // No reply wanted: the candidate answers next. (Asking for one left LiveKit waiting for an
+        // empty "reply" and the interviewer stuck in "thinking", with the candidate still muted.)
+        return new llm.ToolResult(HANDOVER_RESULT, { replyRequired: false });
+      },
+    });
+
     const finishStage = llm.tool({
       description:
-        "Call when the current part of the interview is complete and it's time to move to the next one. Don't announce the move before calling; you'll get instructions for the next part.",
+        "Move to the next part of the interview, as soon as this part's goal is met or a timing note says time is up. You'll say transitionLine right after the call; don't say it before.",
       parameters: z.object({
+        transitionLine: z.string().describe(`The one short sentence you'll say as you move on, in ${languageName(this.#candidate)}.`),
         summary: z.string().describe("One sentence on what the candidate showed in this part."),
         highlights: z
           .array(z.string())
@@ -346,34 +432,40 @@ export class InterviewController {
           .describe("Up to three projects, companies or technologies the candidate mentioned that are worth following up.")
           .optional(),
       }),
-      execute: async ({ summary, highlights }) => {
-        // Gemini sometimes speaks a line in the same turn as the tool call; its transcript lands
-        // a moment after the call. Give it that moment so we know whether it just asked a question.
-        const asked = await this.#spokeQuestionInThisTurn(700);
-        return this.#onFinishStageTool(summary, highlights ?? [], asked);
+      execute: async ({ transitionLine, summary, highlights }) => {
+        // Gemini sometimes asks a question in the same turn as the call; its transcript lands a
+        // moment after. Give it that moment so we know whether to wait for an answer first.
+        const asked = await this.#spokeQuestionInThisTurn(400);
+        return this.#onFinishStageTool(transitionLine, summary, highlights ?? [], asked);
       },
     });
 
     const endInterview = llm.tool({
       description:
-        "Call when the interview is over: after the wrap-up, or if the candidate says they have to leave. You'll then say goodbye.",
-      parameters: z.object({ reason: z.string().describe("Why the interview is ending.") }),
-      execute: async ({ reason }) => {
+        "The only way to end the interview. Call it in the wrap-up when the candidate has nothing more to ask, or at any point if the candidate asks to stop or clearly can't continue. You'll say goodbye right after the call; don't say it before.",
+      parameters: z.object({
+        reason: z
+          .enum(["wrapup_complete", "candidate_asked_to_stop", "candidate_cannot_continue"])
+          .describe("Why the interview is ending."),
+        goodbye: z.string().describe(`Your short, warm goodbye, in ${languageName(this.#candidate)}.`),
+      }),
+      execute: async ({ reason, goodbye }) => {
         if (this.#ended) {
           // The timer ended the interview and asked for a goodbye; Gemini may answer that with
           // this tool call instead of speech. Let its reply to this call be the goodbye.
-          if (this.#farewellPending) return FAREWELL_INSTRUCTIONS;
+          if (this.#farewellPending) return endInterviewResult(goodbye);
           return "The interview is already over and you've said goodbye. Say nothing more.";
         }
-        if (this.#stage !== "wrapup" && !/\b(leave|leaving|stop|quit|end|bye|emergency)\b/i.test(reason)) {
-          return "Only end the interview during the wrap-up, or if the candidate asks to leave. Continue the current part.";
+        if (reason === "wrapup_complete" && this.#stage !== "wrapup") {
+          return "You're not in the wrap-up yet. Continue the current part of the interview.";
         }
+        this.#logger.info({ reason, stage: this.#stage }, "interviewer ended the interview");
         void this.#finish("tool");
-        return "Now say a brief, warm goodbye in one or two sentences: thank them for their time and wish them luck. Don't ask anything else.";
+        return endInterviewResult(goodbye);
       },
     });
 
-    return { finishStage, endInterview };
+    return { handOver, finishStage, endInterview };
   }
 
   #spokeQuestionInThisTurn(waitMs: number): Promise<boolean> {
@@ -388,7 +480,12 @@ export class InterviewController {
     });
   }
 
-  #onFinishStageTool(summary: string, highlights: string[], askedJustNow: boolean): string | ReturnType<typeof llm.handoff> {
+  #onFinishStageTool(
+    transitionLine: string,
+    summary: string,
+    highlights: string[],
+    askedJustNow: boolean,
+  ): string | ReturnType<typeof llm.handoff> {
     if (this.#ended) return "The interview is already over.";
     if (this.#transitioning) return "You're already moving on. Continue.";
     if (this.#stage === "wrapup") return "This is the wrap-up. When you're done, call endInterview instead.";
@@ -398,13 +495,14 @@ export class InterviewController {
     const next = this.#nextStage();
 
     const elapsed = (Date.now() - this.#stageStartedAt) / 1000;
-    const minimum = this.#durations[this.#stage] * MIN_STAGE_FRACTION[this.#stage];
+    const minimum = this.#budget(this.#stage) * MIN_STAGE_FRACTION[this.#stage];
     if (elapsed < minimum) {
       this.#logger.info({ stage: this.#stage, elapsed: Math.round(elapsed) }, "finishStage refused: too early");
       return "It's too early to move on. Stay in this part: react to the candidate's last answer and ask your next question.";
     }
     this.#transitioning = true;
     this.#recordStage(summary, highlights);
+    this.#carryOvertime();
     this.#logger.info({ from: this.#stage, to: next, by: "interviewer", afterQuestion: askedJustNow }, "stage transition");
     return llm.handoff({
       agent: this.#buildAgent(next, { mode: "tool" }),
@@ -412,7 +510,7 @@ export class InterviewController {
       // stage's instructions are already active, so its first question follows that answer.
       returns: askedJustNow
         ? "Noted. You just asked the candidate a question, so produce no speech at all now (not even filler) and wait for their answer. Then react briefly and continue with the next part of the interview."
-        : `Moving on. ${bridgeInstructions(next, false)}`,
+        : finishStageResult(next, transitionLine),
     });
   }
 
@@ -424,6 +522,9 @@ export class InterviewController {
       // Warm the cache so the first review doesn't wait for LeetCode.
       void fetchProblemStatement(this.#problem);
     }
+    // The stage's budget is decided now, so its instructions plan for the time it really gets.
+    this.#budgets[stage] = Math.max(Math.round(this.#durations[stage] * MIN_BUDGET_FRACTION), this.#durations[stage] - this.#debtSec);
+    this.#debtSec = 0;
     return new StageAgent(stage, stageInstructions(stage, this.#context(stage)), this.#tools, (agent) =>
       this.#enterStage(agent, entry),
     );
@@ -438,7 +539,7 @@ export class InterviewController {
     this.#silence.reset("new stage");
     this.#scheduleDeadlines(stage);
     await this.#publishStage(stage);
-    this.#logger.info({ stage, durationSec: this.#durations[stage], entry: entry.mode }, "stage started");
+    this.#logger.info({ stage, budgetSec: this.#budget(stage), entry: entry.mode }, "stage started");
 
     if (entry.mode === "start") {
       if (this.#candidate.style !== "tough") this.#expressions?.show("happiness", "greeting");
@@ -446,46 +547,69 @@ export class InterviewController {
     } else if (entry.mode === "timer" && stage !== "intro") {
       void this.#deliver(bridgeInstructions(stage, entry.cutIn));
     }
-    // entry.mode === "tool": Gemini already replies to the finishStage result with the bridge line.
+    // entry.mode === "tool": Gemini already replies to the finishStage result with its transition.
   }
 
   /**
-   * Makes the interviewer say `line` now, exactly once.
-   *
-   * LiveKit owns turn-taking, so generateReply closes the candidate's open turn in Gemini and
-   * asks for the line. If the candidate is still talking, their audio is detached while the line
-   * plays: otherwise their speech would start a new turn and stop the interviewer mid-sentence.
+   * Makes the interviewer say `line` now, exactly once, without being interrupted: the candidate's
+   * open turn (if they're mid-answer) is closed and their mic stays off toward the AI until the
+   * line has played.
    */
   async #deliver(line: string): Promise<void> {
-    const cutIn = this.#session.userState === "speaking";
-    if (cutIn) {
-      this.#session.clearUserTurn();
-      this.#session.input.setAudioEnabled(false);
-    }
+    if (this.#session.userState === "speaking") this.#session.clearUserTurn();
+    this.#floor.takeForInterviewer();
     try {
-      await this.#session.generateReply({ instructions: line, allowInterruptions: !cutIn }).waitForPlayout();
+      await this.#session.generateReply({ instructions: line, allowInterruptions: false }).waitForPlayout();
     } catch (error) {
       this.#logger.warn({ error: error instanceof Error ? error.message : String(error) }, "interviewer line failed");
-    } finally {
-      if (cutIn) this.#session.input.setAudioEnabled(true);
+    }
+  }
+
+  /** A line between the candidate's turns (review results, acknowledgements); `keep`: don't reset their answer clock. */
+  async #say(line: string, keep = true): Promise<void> {
+    if (keep) this.#floor.keepWindow();
+    else this.#floor.expectLine();
+    try {
+      await this.#session.generateReply({ instructions: line }).waitForPlayout();
+    } catch (error) {
+      this.#logger.warn({ error: error instanceof Error ? error.message : String(error) }, "interviewer line failed");
     }
   }
 
   #scheduleDeadlines(stage: InterviewStage): void {
     this.#clearTimers();
-    const total = this.#durations[stage] * 1000;
+    const budgetMs = this.#budget(stage) * 1000;
+    const at = (fraction: number, run: () => void) => this.#timers.push(setTimeout(run, budgetMs * fraction));
     if (stage !== "wrapup") {
-      this.#timers.push(setTimeout(() => void this.#onSoftDeadline(stage), total * SOFT_DEADLINE_FRACTION));
+      if (budgetMs >= 60_000) at(0.5, () => void this.#onMilestone(stage, false));
+      at(0.8, () => void this.#onMilestone(stage, true));
     }
-    this.#timers.push(setTimeout(() => void this.#onHardDeadline(stage), total));
+    at(1, () => void this.#onTimeUp(stage));
+    this.#timers.push(setTimeout(() => void this.#onHardDeadline(stage), budgetMs + OVERTIME_SEC * 1000));
   }
 
-  async #onSoftDeadline(stage: InterviewStage): Promise<void> {
+  async #onMilestone(stage: InterviewStage, late: boolean): Promise<void> {
     if (this.#stage !== stage || this.#transitioning || this.#ended) return;
-    const secondsLeft = Math.round(this.#durations[stage] * (1 - SOFT_DEADLINE_FRACTION));
-    this.#logger.info({ stage, secondsLeft }, "soft deadline: asking interviewer to wrap up");
-    this.#timeNote = softDeadlineNote(secondsLeft);
+    const secondsLeft = Math.round(this.#secondsLeft());
+    this.#logger.info({ stage, secondsLeft }, late ? "80% of the stage: wrap up soon" : "half of the stage gone");
+    this.#timeNote = milestoneNote(secondsLeft, late);
     await this.#refreshInstructions();
+  }
+
+  /** The budget is used up: the interviewer wraps up at the next chance (up to 10 s of overtime). */
+  async #onTimeUp(stage: InterviewStage): Promise<void> {
+    if (this.#stage !== stage || this.#transitioning || this.#ended) return;
+    this.#logger.info({ stage }, "stage time is up");
+    this.#timeNote = timeUpNote(stage);
+    await this.#refreshInstructions();
+    // Nobody is mid-sentence and the candidate hasn't started answering: move on now. Otherwise
+    // the timing note sent with their answer tells the interviewer to wrap up.
+    const quiet =
+      this.#session.agentState === "listening" &&
+      this.#session.userState !== "speaking" &&
+      this.#floor.owner === "candidate" &&
+      !this.#floor.candidateSpoke;
+    if (quiet) void this.#say(timeUpNowInstructions(stage), false);
   }
 
   async #onHardDeadline(stage: InterviewStage): Promise<void> {
@@ -496,19 +620,44 @@ export class InterviewController {
     }
     this.#transitioning = true;
 
-    // Give the candidate (or the interviewer) a moment to reach a natural pause.
-    const paused = await this.#waitFor(
-      () => this.#session.userState !== "speaking" && this.#session.agentState !== "speaking",
-      PAUSE_GRACE_MS,
-    );
+    // Let the interviewer finish its sentence, then give the candidate a moment to pause.
+    await this.#waitFor(() => this.#session.agentState !== "speaking", FINISH_SENTENCE_MS);
     if (this.#ended) return;
-    const cutIn = !paused && this.#session.userState === "speaking";
-    await this.#stopInterviewer();
+    if (this.#session.agentState === "speaking") await this.#stopInterviewer();
+    const paused = await this.#waitFor(() => this.#session.userState !== "speaking", PAUSE_GRACE_MS);
+    if (this.#ended) return;
+    const cutIn = !paused;
 
     this.#recordStage(undefined, []);
+    this.#carryOvertime();
     const next = this.#nextStage();
     this.#logger.info({ from: stage, to: next, by: "timer", cutIn }, "stage transition");
     this.#session.updateAgent(this.#buildAgent(next, { mode: "timer", cutIn }));
+  }
+
+  /** The candidate's answer time (from handOver) ran out. */
+  async #onAnswerTimeUp({ spoke, speakingNow }: AnswerTimeUp): Promise<void> {
+    if (this.#transitioning || this.#ended || this.#session.agentState !== "listening") return;
+    // The round itself is over: its deadline takes care of moving on.
+    if (this.#secondsLeft() <= 0) return;
+    if (speakingNow) {
+      // Let them finish the sentence they're in.
+      const paused = await this.#waitFor(() => this.#session.userState !== "speaking", 3000);
+      if (this.#transitioning || this.#ended || this.#session.agentState !== "listening") return;
+      if (!paused) {
+        await this.#deliver(ANSWER_TIME_UP_CUT_IN);
+        return;
+      }
+      spoke = true;
+    }
+    if (spoke) {
+      this.#turnNoteExtra = "Their time for this answer ran out.";
+      this.#session.commitUserTurn();
+      return;
+    }
+    this.#silence.reset("answer time up");
+    this.#floor.expectLine();
+    this.#session.generateReply({ instructions: NO_ANSWER_INSTRUCTIONS });
   }
 
   async #finish(by: "tool" | "timer"): Promise<void> {
@@ -518,6 +667,8 @@ export class InterviewController {
     this.#logger.info({ by }, "interview finishing");
 
     if (by === "timer") {
+      // Let the interviewer finish its sentence before the goodbye.
+      await this.#waitFor(() => this.#session.agentState !== "speaking", FINISH_SENTENCE_MS, true);
       await this.#stopInterviewer();
       const before = this.#lastAssistantAt;
       this.#farewellPending = true;
@@ -535,18 +686,34 @@ export class InterviewController {
       this.#farewellPending = false;
     } else {
       // The goodbye is Gemini's reply to the endInterview result: wait for it to start and finish.
+      this.#floor.takeForInterviewer();
       await this.#waitFor(() => this.#session.agentState === "speaking", 6000, true);
       await this.#waitFor(() => this.#session.agentState !== "speaking", 15000, true);
     }
     // Don't let any late reply play (or show in the transcript) after the goodbye.
+    this.#floor.dispose();
     this.#session.output.setAudioEnabled(false);
     this.#session.output.setTranscriptionEnabled(false);
+    this.#session.input.setAudioEnabled(false);
     await this.#publishStage("ended");
     await new Promise((r) => setTimeout(r, 1500));
     this.#onFinished();
   }
 
   // ---- Helpers -------------------------------------------------------------------------------
+
+  #budget(stage: InterviewStage): number {
+    return this.#budgets[stage] ?? this.#durations[stage];
+  }
+
+  #secondsLeft(): number {
+    return this.#budget(this.#stage) - (Date.now() - this.#stageStartedAt) / 1000;
+  }
+
+  /** Overtime this stage used comes out of the next one. */
+  #carryOvertime(): void {
+    this.#debtSec = Math.min(OVERTIME_SEC, Math.max(0, Math.round(-this.#secondsLeft())));
+  }
 
   #nextStage(): Exclude<InterviewStage, "intro"> {
     const i = STAGES.indexOf(this.#stage);
@@ -562,7 +729,7 @@ export class InterviewController {
   #context(stage: InterviewStage): StageContext {
     return {
       candidate: this.#candidate,
-      durationSec: this.#durations[stage],
+      durationSec: this.#budget(stage),
       highlights: this.#highlights,
       summaries: this.#summaries,
       problem: this.#problem,
@@ -575,10 +742,20 @@ export class InterviewController {
     return last && { code: last.code, review: last.review, number: this.#submissions.length };
   }
 
+  async #refreshInstructions(): Promise<void> {
+    try {
+      await this.#session.currentAgent.updateInstructions(
+        stageInstructions(this.#stage, this.#context(this.#stage), this.#timeNote),
+      );
+    } catch (error) {
+      this.#logger.warn({ error: error instanceof Error ? error.message : String(error) }, "failed to update instructions");
+    }
+  }
+
   async #publishStage(stage: InterviewStage | "ended"): Promise<void> {
     const attributes: Record<string, string> = {
       [ATTRIBUTES.stage]: stage,
-      [ATTRIBUTES.stageDurationSec]: stage === "ended" ? "0" : String(this.#durations[stage]),
+      [ATTRIBUTES.stageDurationSec]: stage === "ended" ? "0" : String(this.#budget(stage)),
     };
     if (stage === "coding" && this.#problem) attributes[ATTRIBUTES.problem] = JSON.stringify(this.#problem);
     try {
@@ -589,9 +766,8 @@ export class InterviewController {
   }
 
   /**
-   * Stops the interviewer mid-sentence. A cut-in line is played with interruptions disabled, and
-   * `interrupt()` throws on it (which once left a stage stuck past its deadline): let that line
-   * finish instead.
+   * Stops the interviewer mid-sentence. A line played with interruptions disabled makes
+   * `interrupt()` throw (which once left a stage stuck past its deadline): let it finish instead.
    */
   async #stopInterviewer(): Promise<void> {
     if (this.#session.agentState !== "speaking") return;

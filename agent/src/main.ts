@@ -1,8 +1,12 @@
 import {
   AGENT_NAME,
+  ATTRIBUTES,
   DispatchMetadataSchema,
+  INTERVIEW_LANGUAGES,
   MAX_CODE_CHARS,
   MAX_SESSION_SEC,
+  RPC_BARGE_IN,
+  RPC_DONE,
   STAGE_DURATIONS,
   SUBMISSION_ID_ATTRIBUTE,
   TOPICS,
@@ -51,6 +55,8 @@ export default defineAgent({
         location: config.google.location,
         model: config.google.model,
         voice: config.google.voice,
+        // Helps Gemini's recognition and voice; the prompt is what makes it speak only that language.
+        language: INTERVIEW_LANGUAGES[candidate.language ?? "en"].code,
         apiVersion: "v1beta1",
         // The plugin defaults 3.8 models to NON_BLOCKING tools, whose `willContinue` responses
         // Vertex rejects (closes the session with 1007). BLOCKING works on Vertex.
@@ -70,12 +76,13 @@ export default defineAgent({
       // pause from the end of an answer.
       turnHandling: {
         turnDetection: new inference.TurnDetector(),
-        // Quick when the answer is clearly over, up to TURN_PATIENCE_MS (default 3 s) of
-        // patience mid-thought; adapts to the candidate's pace over the interview.
+        // Quick when the answer is clearly over, up to TURN_PATIENCE_MS (default 4 s) of
+        // patience mid-thought; adapts to the candidate's pace over the interview. The candidate
+        // can always end an answer right away with "Done".
         endpointing: { mode: "dynamic", minDelay: 400, maxDelay: config.turnPatienceMs },
-        // Backchannels ("mm-hm", "yeah") and short noises don't stop the interviewer. No
-        // pause-and-resume on a suspected interruption: the Tavus avatar output doesn't handle
-        // pausing, and its playback fell tens of seconds behind; a real interruption just stops.
+        // The candidate's audio is off toward the AI while it talks (see floor.ts), so these only
+        // matter in the moment right after a barge-in. No pause-and-resume: the Tavus avatar
+        // output doesn't handle pausing, and its playback fell tens of seconds behind.
         interruption: { mode: "adaptive", minDuration: 500, resumeFalseInterruption: false },
       },
     });
@@ -92,7 +99,9 @@ export default defineAgent({
     }, MAX_SESSION_SEC * 1000);
 
     await ctx.connect();
-    const avatar = await startAvatar(session, ctx.room, config.tavus, logger);
+    const { avatar, status: avatarStatus } = await startAvatar(session, ctx.room, config.tavus, logger);
+    // The call shows a note when the avatar is unavailable, with the reason.
+    void ctx.room.localParticipant?.setAttributes({ [ATTRIBUTES.avatar]: avatarStatus }).catch(() => {});
 
     const controller = new InterviewController({
       session,
@@ -102,6 +111,7 @@ export default defineAgent({
       logger,
       onFinished: () => ctx.shutdown("interview finished"),
       reviewer: new CodeReviewer(config.google.project, config.review),
+      floor: config.floor,
       forcedProblem: config.codingProblem,
     });
     const expressions = avatar
@@ -122,6 +132,8 @@ export default defineAgent({
       controller.dispose();
       expressions?.dispose();
       ctx.room.unregisterTextStreamHandler(TOPICS.codeSubmission);
+      ctx.room.localParticipant?.unregisterRpcMethod(RPC_DONE);
+      ctx.room.localParticipant?.unregisterRpcMethod(RPC_BARGE_IN);
       await vision.close();
     });
 
@@ -147,14 +159,23 @@ export default defineAgent({
         },
       },
     });
-    fixGeminiTurnSignals(session);
+    // The interviewer speaks first; the candidate's audio stays off toward the AI until it's done.
+    controller.floor.start();
+    const geminiHooks = fixGeminiTurnSignals(
+      session,
+      () => controller.turnNote(),
+      () => controller.floor.isFillerNow(),
+    );
+    if (geminiHooks) controller.floor.connectGemini(geminiHooks);
+    else logger.warn({}, "couldn't patch the Gemini session; turn signals and timing notes are off");
     logger.info(
       {
         room: ctx.room.name,
         model: config.google.model,
         location: config.google.location,
-        avatar: avatar ? "tavus" : "none",
+        avatar: avatar ? "tavus" : avatarStatus,
         pace,
+        language: candidate.language ?? "en",
         role: candidate.normalizedRole ?? candidate.targetRole,
       },
       "interview started",
@@ -163,6 +184,18 @@ export default defineAgent({
     const participant = await ctx.waitForParticipant();
     controller.watchCandidate(participant);
     vision.start(participant.identity);
+
+    // "Done" button / Space in the candidate's browser: they've finished their answer.
+    ctx.room.localParticipant?.registerRpcMethod(RPC_DONE, async (data) => {
+      if (data.callerIdentity !== participant.identity) return "ignored";
+      return controller.candidateDone();
+    });
+    // The candidate's browser compares their mic with the interviewer's audio (it has both on one
+    // clock, and the echo-cancelled mic) and calls this when they clearly cut in.
+    ctx.room.localParticipant?.registerRpcMethod(RPC_BARGE_IN, async (data) => {
+      if (data.callerIdentity !== participant.identity) return "ignored";
+      return controller.candidateBargeIn();
+    });
 
     // "Submit for review" in Round 3: the code goes to the reviewer, not into Gemini Live's chat.
     ctx.room.registerTextStreamHandler(TOPICS.codeSubmission, (reader, { identity }) => {

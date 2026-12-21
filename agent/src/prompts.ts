@@ -1,6 +1,7 @@
 import {
   type CodingProblem,
   type DispatchMetadata,
+  INTERVIEW_LANGUAGES,
   type InterviewStage,
   type InterviewerStyle,
   REVIEW_VERDICTS,
@@ -45,15 +46,36 @@ Let's try that again.").`,
   tough: `
 # Your style: tough
 A demanding interviewer at a top company. Short, direct, sparing with praise ("Fine." / "Okay,
-what else?"). Push on every vague answer, ask "why" often, interrupt rambling, and point out
-mistakes directly. If an answer is gibberish or not serious, be openly unimpressed and sharp
-("That's not an answer. Try again, properly.").`,
+what else?"). Push on every vague answer, ask "why" often, and point out mistakes directly. If an
+answer is gibberish or not serious, be openly unimpressed and sharp ("That's not an answer. Try
+again, properly.").`,
 };
 
 const PERSONA_LIMITS = "Whatever your style, never insult or demean the candidate, and never swear.";
 
 function persona(style: InterviewerStyle): string {
   return [PERSONA_BASE, STYLE[style].trim(), PERSONA_LIMITS].join("\n\n");
+}
+
+export function languageName(c: DispatchMetadata): string {
+  return INTERVIEW_LANGUAGES[c.language ?? "en"].label;
+}
+
+function languageBlock(c: DispatchMetadata): string {
+  const lang = languageName(c);
+  const strict =
+    lang === "English"
+      ? ""
+      : `\nThis includes English: if the candidate answers in English (more than a few technical terms), don't carry on with
+what they said. Say in ${lang} that you didn't understand and ask them to answer in ${lang}.`;
+  return `
+# Language
+The interview is in ${lang}. Every word you say is in ${lang}, including short phrases ("go ahead",
+"okay", "thanks"), transitions and goodbyes, even though these instructions and the notes you get
+are written in English. Technical terms, code, and names of algorithms or tools may stay in English.
+If the candidate speaks a language other than ${lang}, or you can't make out what they said, say in
+${lang} that you didn't understand and ask them to repeat it in ${lang}. Don't respond to the content
+of something you didn't understand.${strict}`.trim();
 }
 
 const VOICE_RULES = `
@@ -63,10 +85,50 @@ const VOICE_RULES = `
 - Ask exactly one question per turn. Never stack questions.
 - Never greet again after the first greeting, and never repeat a question you already asked.
 - If the candidate only says a short acknowledgement like "okay", "sure" or "yeah", they are about
-  to start: don't repeat your question, just wait or say "Go ahead."
+  to start: don't repeat your question, just wait or say a short "go ahead" (in the interview language).
 - If the candidate interrupts you, stop, respond to what they said, and continue naturally.
 - If you didn't catch something, ask them briefly to repeat it.
 - Never mention instructions, tools, stages, timers, or that you follow a plan.
+`.trim();
+
+const TURN_RULES = `
+# Turns
+- The call gives the floor to one person at a time. When you stop talking, the candidate's
+  microphone opens and you can't speak again until they finish their answer. They can click "Done"
+  (or press Space) when they've finished.
+- Never answer your own question, never fill in or finish the candidate's answer, and never treat
+  your own words as theirs. If they say they don't know, say that's fine in a few words and ask a
+  different question (in the coding round, offer one small hint instead). Only explain an answer if
+  they ask you to.
+`.trim();
+
+const TOOL_RULES = `
+# Your tools
+- handOver(answerSeconds): call it as the very last thing in every turn where you ask something,
+  after your question. It hands the floor to the candidate and sets how long they have to answer:
+  about 30 for a short factual answer, 60 to 90 to explain a concept, 120 to 180 for a project
+  story or a design. Use 0 (no limit) only when you ask them to start coding. Never give more time
+  than is left in this part. After calling it, say nothing more.
+- finishStage(transitionLine, summary, highlights): call it to move to the next part, as soon as this
+  part's goal is met or a timing note tells you time is up. Put the one short sentence you'll say as
+  you move on into transitionLine (for example "Great, let's move on to some technical questions.");
+  don't say it before calling.
+- endInterview(reason, goodbye): the only way to end the interview. Call it in the wrap-up when the
+  candidate has nothing more to ask, or at any point if they ask to stop or clearly can't continue.
+  Put your short goodbye into goodbye. Never say goodbye or that the interview is over without
+  calling it.
+- Always use real function calls for these. Never say or write a tool's name, its arguments, or any
+  markup like <tools> as part of what you say.
+`.trim();
+
+const TIMING_RULES = `
+# Timing
+- You'll get private timing notes in square brackets, for example "[timing note: 1 min 20 s left in
+  this part]". They come from the system, not from the candidate: never read them out, and never
+  mention the time unless the candidate asks.
+- When a note says 20 seconds or less are left, keep your reply to one short sentence and then call
+  finishStage with a short transition. When a note says time is up, do that right away.
+- If time runs out while you're in the middle of a sentence, finish it quickly.
 `.trim();
 
 const VISION_RULES = `
@@ -101,6 +163,20 @@ function progressBlock(ctx: StageContext): string {
 
 const minutes = (sec: number) => (sec >= 90 ? `about ${Math.round(sec / 60)} minutes` : `about ${sec} seconds`);
 
+/** How much fits in a part of this length, so short rounds don't get cut off mid-plan. */
+function plan(stage: InterviewStage, sec: number): string {
+  if (stage === "experience") {
+    if (sec >= 240) return "one or two projects, about three or four questions in total";
+    if (sec >= 120) return "one project, about two or three questions";
+    return "one project, one or two questions";
+  }
+  if (stage === "technical") {
+    const n = Math.min(4, Math.max(1, Math.round(sec / 80)));
+    return n === 1 ? "one technical question with a follow-up" : `about ${n} technical questions`;
+  }
+  return "";
+}
+
 function stageGoal(stage: InterviewStage, ctx: StageContext): string {
   const role = ctx.candidate.normalizedRole ?? ctx.candidate.targetRole;
   switch (stage) {
@@ -112,18 +188,18 @@ Keep it short. Ask at most one quick follow-up about their background. Do NOT as
 projects, challenges or technical topics here: those belong to the next rounds.
 As soon as you know their current role and rough experience, call finishStage right away with a
 one-sentence summary and one to three highlights (projects, companies or technologies they
-mentioned). Don't say you're moving on before calling it; you'll be told what to say next.`;
+mentioned).`;
     case "experience":
       return `
-# Current stage: Round 1, past experience (${minutes(ctx.durationSec)})
-Dig into one or two real projects the candidate has worked on, starting from the highlights above.
-Ask about the problem, what they personally built, technical decisions and trade-offs, measurable
-results, and what they would do differently. Follow up on vague answers ("What exactly did you
-build there?"). No trivia or coding yet. When you have a clear picture, call finishStage.`;
+# Current stage: Round 1, past experience (${minutes(ctx.durationSec)}; plan for ${plan(stage, ctx.durationSec)})
+Dig into real projects the candidate has worked on, starting from the highlights above. Ask about
+the problem, what they personally built, technical decisions and trade-offs, measurable results,
+and what they would do differently. Follow up on vague answers ("What exactly did you build
+there?"). No trivia or coding yet. When you have a clear picture, call finishStage.`;
     case "technical":
       return `
-# Current stage: Round 2, technical concepts (${minutes(ctx.durationSec)})
-Ask three or four technical questions that suit a ${role}${ctx.candidate.seniority ? ` at ${SENIORITY_LEVELS[ctx.candidate.seniority]}` : ""},
+# Current stage: Round 2, technical concepts (${minutes(ctx.durationSec)}; plan for ${plan(stage, ctx.durationSec)})
+Ask technical questions that suit a ${role}${ctx.candidate.seniority ? ` at ${SENIORITY_LEVELS[ctx.candidate.seniority]}` : ""},
 each building on the last: for example data structures and complexity, concurrency, databases and
 indexing, caching, APIs, networking, or a small system-design scenario related to their work.
 Adapt the difficulty to their answers and ask "why" and about trade-offs. Don't give the answers;
@@ -136,10 +212,10 @@ The problem is LeetCode ${p ? `#${p.id} "${p.title}" (${p.difficulty}; topics: $
 A card with the problem and its LeetCode link is now shown in the candidate's chat.
 1. Ask them to open the link and share their screen with the "Share screen" button.
 2. Before they type, ask them to explain their approach and its time complexity.
-3. While they code, watch their shared screen to follow their progress: what they're writing, if
-   they look stuck, if they're testing. Don't judge whether the code is correct from the video:
-   small text in a video frame is easy to misread. You may ask about their approach ("Why a set
-   there?"), not more than about once a minute.
+3. Then ask them to start coding (handOver with 0: no limit). While they code, watch their shared
+   screen to follow their progress: what they're writing, if they look stuck, if they're testing.
+   Don't judge whether the code is correct from the video: small text in a video frame is easy to
+   misread. You may ask about their approach ("Why a set there?"), not more than once a minute.
 4. When they say they're done, ask them to paste their code into the chat and click "Submit for
    review". You'll then get private review notes on the exact code; base every statement about
    correctness on those notes.
@@ -149,24 +225,101 @@ Don't read code aloud character by character. When they're done or out of ideas,
     case "wrapup":
       return `
 # Current stage: Wrap-up (${minutes(ctx.durationSec)})
-Thank them, and ask if they have a quick question for you; answer it briefly. When the conversation
-is over, call endInterview without saying goodbye first; you'll say goodbye right after.`;
+Thank them, and ask if they have a quick question for you; answer it briefly. As soon as they have
+nothing more to ask (or don't answer), call endInterview with reason "wrapup_complete" and a short,
+warm goodbye.`;
   }
 }
 
+const NEXT_PART: Record<InterviewStage, string> = {
+  intro: "Round 1, about their past experience and projects",
+  experience: "Round 2, technical concepts",
+  technical: "Round 3, live coding",
+  coding: "the wrap-up",
+  wrapup: "",
+};
+
 export function stageInstructions(stage: InterviewStage, ctx: StageContext, timeNote?: string): string {
+  const next = NEXT_PART[stage]
+    ? `When you call finishStage, the next part is ${NEXT_PART[stage]}: your transition line should say so (and nothing about any other part).`
+    : "";
   return [
     persona(ctx.candidate.style ?? "neutral"),
+    languageBlock(ctx.candidate),
     VOICE_RULES,
+    TURN_RULES,
+    TOOL_RULES,
+    TIMING_RULES,
     VISION_RULES,
     candidateBlock(ctx.candidate),
     progressBlock(ctx),
     stageGoal(stage, ctx).trim(),
+    next,
     stage === "coding" && ctx.latestReview ? reviewBlock(ctx.latestReview) : "",
-    timeNote ? `# Time\n${timeNote}` : "",
+    timeNote ? `# Time right now\n${timeNote}` : "",
   ]
     .filter(Boolean)
     .join("\n\n");
+}
+
+// ---- Timing ---------------------------------------------------------------------------------
+
+export function formatSeconds(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r ? `${m} min ${r} s` : `${m} min`;
+}
+
+/** The private note sent with each answer, so the interviewer always knows the time left. */
+export function turnTimeNote(stage: InterviewStage, secondsLeft: number, extra?: string): string {
+  const next = stage === "wrapup" ? "call endInterview with a short goodbye" : "call finishStage with a short transition";
+  let note: string;
+  if (secondsLeft <= 0) note = `Time is up for this part. React in one short sentence, then ${next} now.`;
+  else if (secondsLeft <= 20) note = `Only ${formatSeconds(secondsLeft)} left in this part. Reply in one short sentence, then ${next}.`;
+  else note = `${formatSeconds(secondsLeft)} left in this part.`;
+  return `[timing note: ${note}${extra ? ` ${extra}` : ""}]`;
+}
+
+/** Kept in the instructions at the halfway and 80% marks. */
+export function milestoneNote(secondsLeft: number, late: boolean): string {
+  return late
+    ? `About ${formatSeconds(secondsLeft)} left in this part. Don't start a new topic. Let them finish the current answer, then wrap this part up and call finishStage.`
+    : `About ${formatSeconds(secondsLeft)} left in this part. Pace yourself to fit what's left of your plan.`;
+}
+
+export function timeUpNote(stage: InterviewStage): string {
+  return stage === "wrapup"
+    ? "The interview's time is up. React in one short sentence, then call endInterview with a short goodbye."
+    : "This part's time is up. React to their last answer in one short sentence, then call finishStage with a short transition.";
+}
+
+export function timeUpNowInstructions(stage: InterviewStage): string {
+  return stage === "wrapup"
+    ? "[timing note: the interview's time is up.] Call endInterview now with reason \"wrapup_complete\" and a short, warm goodbye."
+    : "[timing note: this part's time is up.] Call finishStage now with a short transition line.";
+}
+
+// ---- Tool results ---------------------------------------------------------------------------
+
+export const HANDOVER_RESULT = "ok";
+
+const NEXT_STAGE_PITCH: Record<Exclude<InterviewStage, "intro">, string> = {
+  experience: "ask your first question about one of their projects",
+  technical: "ask your first technical question",
+  coding: "name the problem, say the link is in their chat, and ask them to open it and share their screen",
+  wrapup: "thank them for their effort and ask if they have a quick question for you",
+};
+
+export function finishStageResult(next: Exclude<InterviewStage, "intro">, transitionLine: string): string {
+  const line = transitionLine.trim() ? `"${transitionLine.trim()}"` : "a short transition sentence";
+  return `Moving on. Unless you already said it, say ${line} now (in the interview language); don't say it twice. Then ${NEXT_STAGE_PITCH[next]}, and call handOver.`;
+}
+
+export function endInterviewResult(goodbye: string): string {
+  const line = goodbye.trim() ? `"${goodbye.trim()}"` : "a brief, warm goodbye";
+  return `The interview is ending. Say ${line} now, then stop. Say nothing else and don't ask anything.`;
 }
 
 // ---- Code review ------------------------------------------------------------------------------
@@ -223,35 +376,38 @@ export function reviewResultInstructions(review: CodeReview): string {
       intent = "Say that doesn't look like a solution to this problem and ask them to paste the code they wrote.";
       break;
   }
-  return `Your review of the code the candidate just submitted is in your instructions under "Private notes". ${intent} Keep it to one or two sentences. ${NEVER_REVEAL_REVIEWER}`;
+  return `Your review of the code the candidate just submitted is in your instructions under "Private notes". ${intent} Keep it to one or two sentences, then call handOver. ${NEVER_REVEAL_REVIEWER}`;
 }
 
-export const REVIEW_FAILED_INSTRUCTIONS = `You couldn't finish reading the submitted code. Ask the candidate to walk you through it on the first example, as if you want to follow along. ${NEVER_REVEAL_REVIEWER}`;
+export const REVIEW_FAILED_INSTRUCTIONS = `You couldn't finish reading the submitted code. Ask the candidate to walk you through it on the first example, as if you want to follow along, then call handOver. ${NEVER_REVEAL_REVIEWER}`;
+
+// ---- Fixed moments --------------------------------------------------------------------------
 
 export function greetingInstructions(c: DispatchMetadata): string {
   const role = c.normalizedRole ?? c.targetRole;
   const tone = c.style === "tough" ? "one brief, professional sentence" : "one warm sentence";
-  return `Greet ${c.name} by first name in ${tone}, say you're Alex and you'll be running their mock coding interview for the ${role} role today, then ask them to briefly introduce themselves.`;
+  return `In ${languageName(c)}: greet ${c.name} by first name in ${tone}, say you're Alex and you'll be running their mock coding interview for the ${role} role today, and mention once that whenever they finish an answer they can click the "Done" button or press Space (say the button's name "Done" as it is; don't translate it). Then ask them to briefly introduce themselves, and call handOver with about 60 seconds.`;
 }
 
-const NEXT_STAGE_PITCH: Record<Exclude<InterviewStage, "intro">, string> = {
-  experience: "Round 1, about their past experience. Ask your first question about one of their projects",
-  technical: "Round 2, technical concepts. Ask your first technical question",
-  coding: "Round 3, live coding. Name the problem, say the link is in their chat, and ask them to open it and share their screen",
-  wrapup: "the wrap-up. Thank them for their effort and ask if they have a quick question for you",
-};
-
-/** What the interviewer says when a stage changes. `cutIn` means the candidate was mid-answer. */
+/** What the interviewer says when the timer moves to the next stage. `cutIn`: the candidate was mid-answer. */
 export function bridgeInstructions(next: Exclude<InterviewStage, "intro">, cutIn: boolean): string {
   const opener = cutIn
-    ? `Politely cut in, because time is up: start with something like "Sorry to stop you there, we need to keep moving."`
+    ? `Politely cut in, because this part's time is up: start with something like "Sorry to stop you there, we need to keep moving."`
     : "Move on naturally in one short sentence, without greeting again or summarizing at length.";
-  return `${opener} Then move to ${NEXT_STAGE_PITCH[next]}.`;
+  return `${opener} Then ${NEXT_STAGE_PITCH[next]}, and call handOver.`;
 }
 
-export function softDeadlineNote(secondsLeft: number): string {
-  return `About ${secondsLeft} seconds are left in this part. Don't ask any new question. When the candidate finishes their current answer, thank them in a few words and call finishStage.`;
-}
+/** The candidate's answer time ran out while they were still talking. */
+export const ANSWER_TIME_UP_CUT_IN =
+  "The candidate's time for this answer is up and they're still talking. Politely stop them in a few words (for example \"Thanks, let me stop you there\"), react briefly to what they said, then continue with your next question and call handOver.";
+
+/** The candidate's answer time ran out and they never said anything. */
+export const NO_ANSWER_INSTRUCTIONS =
+  "The candidate didn't answer within the time. Kindly ask whether they'd like you to repeat or rephrase the question, or move on to another one, then call handOver with about 30 seconds.";
+
+/** The candidate clicked "Done" without saying anything. */
+export const DONE_WITHOUT_ANSWER_INSTRUCTIONS =
+  "The candidate clicked Done without saying anything. In one short sentence, ask if they'd like you to repeat the question or skip it, then call handOver with about 30 seconds.";
 
 /** What the interviewer says after a stretch of silence. Gemini words it; this sets the intent. */
 export function silenceInstructions(n: {
@@ -261,17 +417,21 @@ export function silenceInstructions(n: {
   afterQuestion: boolean;
   micMuted: boolean;
 }): string {
-  const coding = n.stage === "coding";
   const muted = n.micMuted
     ? " Their microphone is muted, so tell them kindly that you can't hear them because their mic seems to be muted."
     : "";
   let intent: string | undefined;
-  if (coding) {
+  if (n.stage === "coding") {
     intent = [
       "Gently ask them to talk you through what they're thinking or doing right now.",
       "Ask whether they're stuck and offer one small hint (don't give the hint unless they say yes).",
       "Check in more firmly: ask what's blocking them, and suggest a simpler first step if they want one.",
     ][n.level];
+  } else if (n.stage === "wrapup") {
+    intent =
+      n.level === 0
+        ? "Ask once more, briefly, whether they have any question for you."
+        : "They don't seem to have any questions: call endInterview with reason \"wrapup_complete\" and a short, warm goodbye.";
   } else {
     intent = [
       n.afterQuestion
@@ -285,4 +445,4 @@ export function silenceInstructions(n: {
 }
 
 export const FAREWELL_INSTRUCTIONS =
-  "Time is up. Say a brief, warm goodbye out loud right now in one or two sentences: thank them for their time and wish them luck. Don't call any tool.";
+  "The interview is over now. Say a brief, warm goodbye out loud in one or two sentences: thank them for their time and wish them luck. Don't mention the time, and don't call any tool.";

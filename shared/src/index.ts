@@ -46,7 +46,118 @@ export const ATTRIBUTES = {
   stageDurationSec: "interview.stageDurationSec",
   /** JSON CodingProblem, set when Round 3 starts. */
   problem: "interview.problem",
+  /** JSON TurnState: who has the floor, and how long the candidate has to answer. */
+  turn: "interview.turn",
+  /** "ok", or why the avatar isn't available (shown as a note in the call). */
+  avatar: "interview.avatar",
 } as const;
+
+/**
+ * Who may speak. While the interviewer talks, the candidate's mic is muted toward the AI
+ * (only a clear voice spike interrupts it). While the candidate answers, the AI can't talk.
+ * `seconds` is how long the candidate has for this answer (null: no limit), counted by the UI
+ * from when it sees the change; `seq` changes on every new turn.
+ */
+export type TurnState = { owner: "interviewer" | "candidate"; seconds: number | null; seq: number };
+
+/** RPC the candidate's browser calls to end their answer ("Done" button or Space). */
+export const RPC_DONE = "interview.done";
+/** RPC the candidate's browser calls when they cut in while the interviewer talks. */
+export const RPC_BARGE_IN = "interview.bargeIn";
+
+/**
+ * Tells a candidate cutting in ("wait, wait") apart from the interviewer's own voice coming back
+ * through their speakers, and from steady noise. Fed ~20 ms frames of two levels in dBFS: the
+ * candidate's mic and what's playing from the interviewer (the "far end").
+ *
+ * It learns how much of the far end leaks into the mic (the echo coupling) while the interviewer
+ * talks, and only counts mic sound clearly above that expected echo (and above the room's noise
+ * floor) as the candidate. Enough of it within a short window is a barge-in. Runs in the browser
+ * (where both signals share one clock) and in the echo test.
+ */
+export class BargeInDetector {
+  #marginDb: number;
+  #minDb: number;
+  /** Echo comes back within this long after the sound played. */
+  #echoWindowMs = 600;
+  #windowMs = 400;
+  #needMs = 200;
+  /** Echo level relative to the far end; starts pessimistic and is learned within a second or two. */
+  #coupling = -12;
+  #ratios: number[] = [];
+  #noise: number[] = [];
+  #far: { t: number; db: number }[] = [];
+  #loud: { t: number; ms: number }[] = [];
+
+  constructor(opts: { marginDb?: number; minDb?: number } = {}) {
+    this.#marginDb = opts.marginDb ?? 10;
+    this.#minDb = opts.minDb ?? -45;
+  }
+
+  get coupling(): number {
+    return this.#coupling;
+  }
+
+  /**
+   * One frame. `listening`: the interviewer has the floor, so a cut-in counts. Returns true at
+   * the moment a barge-in is detected.
+   */
+  push(t: number, micDb: number, farDb: number, ms: number, listening: boolean): boolean {
+    this.#far.push({ t, db: farDb });
+    while (this.#far.length && t - this.#far[0]!.t > this.#echoWindowMs) this.#far.shift();
+    let farMax = -120;
+    for (const f of this.#far) if (f.db > farMax) farMax = f.db;
+    const noiseFloor = percentileOf(this.#noise, 0.2) ?? -70;
+
+    if (!listening) {
+      if (farMax < -55) pushCapped(this.#noise, micDb, 250);
+      this.#loud = [];
+      return false;
+    }
+
+    const expectedEcho = farMax > -70 ? farMax + this.#coupling : -120;
+    const threshold = Math.max(this.#minDb, noiseFloor + 15, expectedEcho + this.#marginDb);
+    const loud = micDb >= threshold;
+    if (!loud && farMax > -50) {
+      pushCapped(this.#ratios, micDb - farMax, 150);
+      if (this.#ratios.length >= 25) this.#coupling = Math.min(0, Math.max(-45, percentileOf(this.#ratios, 0.9)!));
+    }
+
+    this.#loud.push({ t, ms: loud ? ms : 0 });
+    while (this.#loud.length && t - this.#loud[0]!.t > this.#windowMs) this.#loud.shift();
+    let loudMs = 0;
+    for (const f of this.#loud) loudMs += f.ms;
+    if (loudMs >= this.#needMs) {
+      this.#loud = [];
+      return true;
+    }
+    return false;
+  }
+}
+
+function pushCapped(list: number[], value: number, max: number): void {
+  list.push(value);
+  if (list.length > max) list.splice(0, list.length - max);
+}
+
+function percentileOf(list: number[], p: number): number | undefined {
+  if (!list.length) return undefined;
+  const sorted = [...list].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+}
+
+/** Languages the interview can be held in. The report is always in English. */
+export const INTERVIEW_LANGUAGES = {
+  en: { label: "English", code: "en-US" },
+  hi: { label: "Hindi", code: "hi-IN" },
+  es: { label: "Spanish", code: "es-ES" },
+  fr: { label: "French", code: "fr-FR" },
+  de: { label: "German", code: "de-DE" },
+  pt: { label: "Portuguese", code: "pt-BR" },
+  ja: { label: "Japanese", code: "ja-JP" },
+} as const;
+export type InterviewLanguage = keyof typeof INTERVIEW_LANGUAGES;
+const LANGUAGE_KEYS = Object.keys(INTERVIEW_LANGUAGES) as [InterviewLanguage, ...InterviewLanguage[]];
 
 export type CodingProblem = {
   id: number;
@@ -221,6 +332,7 @@ export const SavedProfileSchema = z.object({
   seniority: z.enum(["entry", "mid", "senior", "lead"]).optional(),
   pace: z.enum(["standard", "quick"]).optional(),
   style: z.enum(["friendly", "neutral", "tough"]).optional(),
+  language: z.enum(LANGUAGE_KEYS).optional(),
 });
 export type SavedProfile = z.infer<typeof SavedProfileSchema>;
 
@@ -288,6 +400,7 @@ export const CandidateProfileSchema = z.object({
   seniority: z.enum(["entry", "mid", "senior", "lead"]).optional(),
   pace: z.enum(["standard", "quick"]).optional(),
   style: z.enum(["friendly", "neutral", "tough"]).optional(),
+  language: z.enum(LANGUAGE_KEYS).optional(),
   resume: z
     .string()
     .trim()

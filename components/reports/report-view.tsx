@@ -4,6 +4,7 @@ import {
   type FinalReport,
   GRADED_STAGES,
   type GradedStage,
+  INTERVIEW_LANGUAGES,
   INTERVIEWER_STYLES,
   REPORT_VERDICTS,
   REVIEW_VERDICTS,
@@ -264,6 +265,7 @@ function ReportBody({
           <p className="text-xs text-muted-foreground">
             {dateFormat.format(record.createdAt)} · {durationLabel(record)}
             {profile.style ? ` · ${STYLE_NAME[profile.style]} interviewer` : ""}
+            {profile.language && profile.language !== "en" ? ` · in ${INTERVIEW_LANGUAGES[profile.language].label}` : ""}
           </p>
         </div>
       </section>

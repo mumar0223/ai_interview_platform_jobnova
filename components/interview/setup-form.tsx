@@ -2,7 +2,9 @@
 
 import {
   type CandidateProfile,
+  INTERVIEW_LANGUAGES,
   INTERVIEWER_STYLES,
+  type InterviewLanguage,
   type InterviewerStyle,
   PACE_OPTIONS,
   SENIORITY_LEVELS,
@@ -28,6 +30,10 @@ type Props = {
   onSubmit: (profile: CandidateProfile) => void;
 };
 
+const LANGUAGE_OPTIONS = Object.fromEntries(
+  Object.entries(INTERVIEW_LANGUAGES).map(([key, { label }]) => [key, label]),
+) as Record<InterviewLanguage, string>;
+
 const ROUNDS = [
   { icon: UserRound, title: "Introduction", text: "A quick hello: who you are and what you work on.", time: "2 min" },
   { icon: MessagesSquare, title: "Round 1 · Past experience", text: "A deep dive on projects you've built.", time: "5 min" },
@@ -41,11 +47,12 @@ export function SetupForm({ busy, error, fieldErrors, onSubmit }: Props) {
   const [seniority, setSeniority] = useState<Seniority | undefined>();
   const [pace, setPace] = useState<keyof typeof PACE_OPTIONS>("standard");
   const [style, setStyle] = useState<InterviewerStyle>("neutral");
+  const [language, setLanguage] = useState<InterviewLanguage>("en");
   const [resume, setResume] = useState("");
 
   function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    onSubmit({ name, targetRole, seniority, pace, style, resume: resume || undefined });
+    onSubmit({ name, targetRole, seniority, pace, style, language, resume: resume || undefined });
   }
 
   return (
@@ -131,11 +138,16 @@ export function SetupForm({ busy, error, fieldErrors, onSubmit }: Props) {
                 </Field>
               </div>
 
-              <Field>
-                <FieldLabel>Interviewer style</FieldLabel>
-                <OptionMenu options={INTERVIEWER_STYLES} value={style} onChange={setStyle} placeholder="Select a style" />
-                <FieldDescription>Tough interviewers push harder and praise less.</FieldDescription>
-              </Field>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel>Interviewer style</FieldLabel>
+                  <OptionMenu options={INTERVIEWER_STYLES} value={style} onChange={setStyle} placeholder="Select a style" />
+                </Field>
+                <Field>
+                  <FieldLabel>Language</FieldLabel>
+                  <OptionMenu options={LANGUAGE_OPTIONS} value={language} onChange={setLanguage} placeholder="Select a language" />
+                </Field>
+              </div>
 
               <Field data-invalid={Boolean(fieldErrors.resume) || undefined}>
                 <FieldLabel htmlFor="resume">Resume highlights</FieldLabel>

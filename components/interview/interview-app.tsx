@@ -76,6 +76,7 @@ export function InterviewApp() {
             seniority: profile.seniority,
             pace: profile.pace,
             style: profile.style,
+            language: profile.language,
           });
           void recorder.start();
           setStep({ name: "room", details, choices, recorder });

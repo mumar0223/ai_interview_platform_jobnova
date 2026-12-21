@@ -50,7 +50,7 @@ export function StageTracker({
         aria-label="Time left in this stage"
       >
         <Clock className="size-3" />
-        {left !== null ? formatTime(left) : "–:––"}
+        {left === null ? "–:––" : left === 0 ? "Wrapping up" : formatTime(left)}
       </span>
     </div>
   );

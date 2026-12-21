@@ -148,7 +148,23 @@ const room = new Room();
 room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: unknown, p: RemoteParticipant) => {
   if (p.kind === ParticipantKind.AGENT && track.kind === TrackKind.KIND_AUDIO) void watchInterviewer(track);
 });
+let agentIdentity = "";
+let turnOwner = "interviewer";
+const turnLog: string[] = [];
+let agentLeftAt: number | null = null;
+room.on(RoomEvent.ParticipantDisconnected, (p: RemoteParticipant) => {
+  if (p.identity === agentIdentity) agentLeftAt = performance.now();
+});
 room.on(RoomEvent.ParticipantAttributesChanged, (_changed: Record<string, string>, p: Participant) => {
+  if (p.attributes["interview.stage"]) agentIdentity = p.identity;
+  const rawTurn = p.attributes["interview.turn"];
+  if (rawTurn) {
+    const turn = JSON.parse(rawTurn) as { owner: string; seconds: number | null };
+    if (turn.owner !== turnOwner) {
+      turnOwner = turn.owner;
+      if (turn.owner === "candidate") turnLog.push(`${ts()} candidate's turn (${turn.seconds ?? "no limit"} s, stage ${stage})`);
+    }
+  }
   const s = p.attributes["interview.stage"];
   if (s && s !== stage) {
     stage = s;
@@ -235,6 +251,9 @@ try {
   await waitQuiet(20000); // greeting
   log("candidate: self-introduction");
   await sayAndWait(pcmChunks(args.intro));
+  await sleep(300);
+  const done = await room.localParticipant!.performRpc({ destinationIdentity: agentIdentity, method: "interview.done", payload: "" }).catch((e: unknown) => `error ${String(e)}`);
+  log(`candidate: clicked Done -> ${done}`);
 
   if (!(await waitStage("experience", 60000))) throw new Error("never reached Round 1");
   await waitQuiet(20000);
@@ -265,12 +284,18 @@ try {
   await waitStage("wrapup", 90000);
   clearInterval(pushScreen);
   await waitStage("ended", 90000);
+  const endedAt = performance.now();
+  const end = performance.now() + 15000;
+  while (agentLeftAt === null && performance.now() < end) await sleep(100);
+  log(agentLeftAt !== null ? `interviewer left the room ${Math.round(agentLeftAt - endedAt)} ms after "ended"` : "interviewer did NOT leave within 15 s");
 } catch (error) {
   log(`ERROR ${error instanceof Error ? error.message : error}`);
 } finally {
   running = false;
   console.log("\n--- stages");
   for (const s of stageLog) console.log(s);
+  console.log("\n--- floor");
+  console.log(turnLog.join("\n") || "(never)");
   console.log("\n--- code review updates");
   console.log(reviewLog.length ? reviewLog.join("\n") : "(none)");
   console.log("\n--- interviewer started speaking over the candidate");

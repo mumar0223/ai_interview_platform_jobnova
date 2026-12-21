@@ -46,7 +46,11 @@ const EnvSchema = z
     CODING_PROBLEM: optional,
     // Longest silence (ms) the interviewer waits before replying when it isn't sure the
     // candidate has finished. Higher = fewer cut-offs for hesitant speakers, slower replies.
-    TURN_PATIENCE_MS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1000).max(8000).default(3000)),
+    // The candidate can always end an answer instantly with "Done", so this can be generous.
+    TURN_PATIENCE_MS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1000).max(8000).default(4000)),
+    // The candidate's mic stays off this long after the interviewer stops, so the tail of its own
+    // echo can't be heard as an answer.
+    ECHO_TAIL_MS: z.preprocess(blankToUndefined, z.coerce.number().int().min(0).max(2000).default(600)),
 
     // Submitted Round 3 code is reviewed by a separate text model (Live only watches the screen).
     REVIEW_MODEL: z.preprocess(blankToUndefined, z.string().default("gemini-3.8-flash")),
@@ -102,6 +106,7 @@ export const config = {
   pace: env.INTERVIEW_PACE,
   codingProblem: env.CODING_PROBLEM,
   turnPatienceMs: env.TURN_PATIENCE_MS,
+  floor: { echoTailMs: env.ECHO_TAIL_MS },
   review: { model: env.REVIEW_MODEL, location: env.REVIEW_LOCATION, thinking: env.REVIEW_THINKING },
   emotion: { model: env.EMOTION_MODEL, location: env.EMOTION_LOCATION },
 } as const;

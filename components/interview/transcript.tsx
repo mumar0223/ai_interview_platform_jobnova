@@ -13,7 +13,7 @@ import type { Timeline } from "./interview-timeline";
 import { ProblemCard } from "./problem-card";
 
 type Item =
-  | { kind: "message"; id: string; at: number; fromCandidate: boolean; text: string }
+  | { kind: "message"; id: string; at: number; fromCandidate: boolean; text: string; cut?: boolean }
   | { kind: "code"; id: string; at: number; submission: Submission }
   | { kind: "stage"; id: string; at: number; label: string }
   | { kind: "problem"; id: string; at: number; problem: CodingProblem };
@@ -120,6 +120,7 @@ function TimelineItem({ item, timeline }: { item: Item; timeline: Timeline }) {
             )}
           >
             {item.text}
+            {item.cut && <span className="text-muted-foreground"> —</span>}
           </p>
         </div>
       );
