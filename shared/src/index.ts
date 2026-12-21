@@ -22,7 +22,7 @@ export const STAGE_INFO: Record<InterviewStage, { label: string; short: string }
 export const STAGE_DURATIONS = {
   standard: { intro: 120, experience: 300, technical: 300, coding: 600, wrapup: 60 },
   quick: { intro: 60, experience: 120, technical: 120, coding: 240, wrapup: 45 },
-  test: { intro: 35, experience: 40, technical: 40, coding: 45, wrapup: 25 },
+  test: { intro: 35, experience: 40, technical: 40, coding: 75, wrapup: 25 },
 } as const satisfies Record<string, Record<InterviewStage, number>>;
 export type InterviewPace = keyof typeof STAGE_DURATIONS;
 
@@ -57,6 +57,52 @@ export type CodingProblem = {
   topics: string[];
 };
 
+/** Text-stream topics between the candidate's browser and the agent. */
+export const TOPICS = {
+  /** Browser → agent: code the candidate submits for review (Round 3). */
+  codeSubmission: "interview.code",
+  /** Agent → browser: a CodeReviewUpdate as JSON. */
+  codeReview: "interview.review",
+} as const;
+/** Stream attribute carrying the browser's id for a code submission, echoed in the review. */
+export const SUBMISSION_ID_ATTRIBUTE = "interview.submissionId";
+/** Longest code the candidate can submit for review. */
+export const MAX_CODE_CHARS = 8000;
+
+export const REVIEW_VERDICTS = {
+  correct: "Looks correct",
+  partially_correct: "Partly correct",
+  incorrect: "Has a bug",
+  incomplete: "Incomplete",
+  not_code: "Not a solution",
+} as const;
+export type ReviewVerdict = keyof typeof REVIEW_VERDICTS;
+
+/**
+ * What the candidate sees about a review during the interview: the verdict, complexity and
+ * how many issues were found. The details stay with the interviewer (and the final report).
+ */
+export type CodeReviewUpdate =
+  | { id: string; status: "reviewing" }
+  | { id: string; status: "rejected"; reason: string }
+  | { id: string; status: "failed" }
+  | {
+      id: string;
+      status: "done";
+      verdict: ReviewVerdict;
+      timeComplexity: string;
+      spaceComplexity: string;
+      issueCount: number;
+    };
+
+/** How the interviewer comes across. */
+export const INTERVIEWER_STYLES = {
+  friendly: "Friendly and encouraging",
+  neutral: "Neutral, like most interviews",
+  tough: "Tough and direct",
+} as const;
+export type InterviewerStyle = keyof typeof INTERVIEWER_STYLES;
+
 export const SENIORITY_LEVELS = {
   entry: "Entry level (0–2 years)",
   mid: "Mid level (2–5 years)",
@@ -74,6 +120,7 @@ export const CandidateProfileSchema = z.object({
   targetRole: z.string().trim().min(2, "Enter the role you're interviewing for").max(120),
   seniority: z.enum(["entry", "mid", "senior", "lead"]).optional(),
   pace: z.enum(["standard", "quick"]).optional(),
+  style: z.enum(["friendly", "neutral", "tough"]).optional(),
   resume: z
     .string()
     .trim()

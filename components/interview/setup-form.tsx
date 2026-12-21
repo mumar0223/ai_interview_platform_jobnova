@@ -2,6 +2,8 @@
 
 import {
   type CandidateProfile,
+  INTERVIEWER_STYLES,
+  type InterviewerStyle,
   PACE_OPTIONS,
   SENIORITY_LEVELS,
   type Seniority,
@@ -37,11 +39,12 @@ export function SetupForm({ busy, error, fieldErrors, onSubmit }: Props) {
   const [targetRole, setTargetRole] = useState("");
   const [seniority, setSeniority] = useState<Seniority | undefined>();
   const [pace, setPace] = useState<keyof typeof PACE_OPTIONS>("standard");
+  const [style, setStyle] = useState<InterviewerStyle>("neutral");
   const [resume, setResume] = useState("");
 
   function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    onSubmit({ name, targetRole, seniority, pace, resume: resume || undefined });
+    onSubmit({ name, targetRole, seniority, pace, style, resume: resume || undefined });
   }
 
   return (
@@ -123,6 +126,12 @@ export function SetupForm({ busy, error, fieldErrors, onSubmit }: Props) {
                   <OptionMenu options={PACE_OPTIONS} value={pace} onChange={setPace} placeholder="Select a length" />
                 </Field>
               </div>
+
+              <Field>
+                <FieldLabel>Interviewer style</FieldLabel>
+                <OptionMenu options={INTERVIEWER_STYLES} value={style} onChange={setStyle} placeholder="Select a style" />
+                <FieldDescription>Tough interviewers push harder and praise less.</FieldDescription>
+              </Field>
 
               <Field data-invalid={Boolean(fieldErrors.resume) || undefined}>
                 <FieldLabel htmlFor="resume">Resume highlights</FieldLabel>

@@ -33,7 +33,8 @@ export function ProblemCard({ problem }: { problem: CodingProblem }) {
         Open on LeetCode <ExternalLink data-icon="inline-end" />
       </Button>
       <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        <MonitorUp className="size-3.5" /> Then click “Share screen” so your interviewer can follow along.
+        <MonitorUp className="size-3.5 shrink-0" /> Click “Share screen” so your interviewer can follow along. When
+        you&apos;re done, paste your code below and submit it for review.
       </p>
     </div>
   );

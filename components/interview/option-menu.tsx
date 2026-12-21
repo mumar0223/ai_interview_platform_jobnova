@@ -31,7 +31,7 @@ export function OptionMenu<K extends string>({
       <DropdownMenuContent align="start" className="w-(--anchor-width)">
         <DropdownMenuRadioGroup value={value ?? ""} onValueChange={(v) => onChange(v as K)}>
           {(Object.entries(options) as [K, string][]).map(([key, label]) => (
-            <DropdownMenuRadioItem key={key} value={key}>
+            <DropdownMenuRadioItem key={key} value={key} closeOnClick>
               {label}
             </DropdownMenuRadioItem>
           ))}

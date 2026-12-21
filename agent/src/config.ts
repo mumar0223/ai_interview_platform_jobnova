@@ -47,6 +47,15 @@ const EnvSchema = z
     // Longest silence (ms) the interviewer waits before replying when it isn't sure the
     // candidate has finished. Higher = fewer cut-offs for hesitant speakers, slower replies.
     TURN_PATIENCE_MS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1000).max(8000).default(3000)),
+
+    // Submitted Round 3 code is reviewed by a separate text model (Live only watches the screen).
+    REVIEW_MODEL: z.preprocess(blankToUndefined, z.string().default("gemini-3.8-flash")),
+    REVIEW_LOCATION: z.preprocess(blankToUndefined, z.string().default("global")),
+    // How hard the reviewer thinks: MEDIUM took ~4-5 s per review, HIGH ~5-7 s, LOW ~2-3 s.
+    REVIEW_THINKING: z.preprocess(blankToUndefined, z.enum(["LOW", "MEDIUM", "HIGH"]).default("MEDIUM")),
+    // Small fast model that picks the avatar's facial expression for each reply.
+    EMOTION_MODEL: z.preprocess(blankToUndefined, z.string().default("gemini-3.5-flash-lite")),
+    EMOTION_LOCATION: z.preprocess(blankToUndefined, z.string().default("global")),
   })
   .refine(
     (e) => e.GOOGLE_APPLICATION_CREDENTIALS || (e.GOOGLE_CLIENT_EMAIL && e.GOOGLE_PRIVATE_KEY),
@@ -93,6 +102,8 @@ export const config = {
   pace: env.INTERVIEW_PACE,
   codingProblem: env.CODING_PROBLEM,
   turnPatienceMs: env.TURN_PATIENCE_MS,
+  review: { model: env.REVIEW_MODEL, location: env.REVIEW_LOCATION, thinking: env.REVIEW_THINKING },
+  emotion: { model: env.EMOTION_MODEL, location: env.EMOTION_LOCATION },
 } as const;
 
 export type AgentConfig = typeof config;

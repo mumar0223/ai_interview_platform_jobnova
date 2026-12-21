@@ -4,8 +4,25 @@ type ClientEvent = { type: string; value: Record<string, unknown> };
 type Patchable = {
   sendClientEvent: (event: ClientEvent) => void;
   inUserActivity: boolean;
+  emit: (event: string | symbol, ...args: unknown[]) => boolean;
+  /** The plugin's copy of the conversation, including replies that were generated but never played. */
+  _chatCtx?: { items: { type: string; role?: string; textContent?: string }[] };
   [PATCHED]?: true;
 };
+
+const words = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter(Boolean);
+
+/** True when `heard` is (nearly) a copy of one of the interviewer's recent replies. */
+function echoesInterviewer(heard: string, ctx: Patchable["_chatCtx"]): boolean {
+  const h = words(heard);
+  if (h.length < 6 || !ctx) return false;
+  const recent = ctx.items.filter((i) => i.type === "message" && i.role === "assistant").slice(-4);
+  return recent.some((item) => {
+    const said = new Set(words(item.textContent ?? ""));
+    const shared = h.filter((w) => said.has(w)).length;
+    return shared / h.length >= 0.85;
+  });
+}
 const PATCHED = Symbol("jobnova.geminiTurnsPatched");
 
 /** Audio kept from before a turn opens (the plugin sends 50 ms chunks): 2 s. */
@@ -27,7 +44,7 @@ const SHORT_TURN_WINDOW_MS = 4000;
  * 3. Only real speech opens a turn. The plugin also sends `activityStart` when the interviewer
  *    is interrupted for other reasons (e.g. an agent handoff), which made Gemini drop the
  *    reply it was about to give. It's forwarded only while LiveKit's VAD hears the candidate.
- * 4. One reply per turn. The plugin ends a turn with `activityEnd` plus an empty "turn
+ * 4. One reply per turn (5, an echo filter, is at the end). The plugin ends a turn with `activityEnd` plus an empty "turn
  *    complete" message, and Gemini answered both (a junk "<no speech>" text, then the real
  *    reply 1–2 s later). The empty message is dropped. If it carries instructions (a cut-in),
  *    they go first inside the open turn, then `activityEnd`, so the reply follows them.
@@ -135,6 +152,18 @@ export function fixGeminiTurnSignals(session: voice.AgentSession): void {
 
     flushEnd();
     send(event);
+  };
+
+  // 5. Gemini sometimes reports the interviewer's own interrupted reply as the candidate's
+  //    input transcription (seen when a bridge line was cut before it played, with the
+  //    candidate silent). It then showed up as "You" in the transcript. Drop such echoes.
+  const emit = target.emit.bind(target);
+  target.emit = (event, ...args) => {
+    if (event === "input_audio_transcription_completed") {
+      const transcript = (args[0] as { transcript?: string } | undefined)?.transcript ?? "";
+      if (echoesInterviewer(transcript, target._chatCtx)) return false;
+    }
+    return emit(event, ...args);
   };
   target[PATCHED] = true;
 }

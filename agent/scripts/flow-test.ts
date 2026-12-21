@@ -7,7 +7,7 @@
  *   intro      say a self-introduction (the interviewer should finish the stage itself)
  *   Round 1    talk non-stop past the deadline (the interviewer must cut in)
  *   Round 2    stay silent (the timer moves on without a cut-in)
- *   Round 3    share a "screen" showing buggy code, paste code into the chat
+ *   Round 3    share a "screen" showing buggy code, submit it for review, then submit a fix
  *   wrap-up    wait for the interview to end
  */
 import {
@@ -163,6 +163,52 @@ room.registerTextStreamHandler("lk.transcription", async (reader, info) => {
   if (text) segments.set(id, `${ts()} ${info.identity.startsWith("candidate-") ? "CANDIDATE" : "interviewer"}: ${text}`);
 });
 
+// ---- Code review (Round 3) -----------------------------------------------------------------
+const BUGGY_JAVA = `class Solution {
+    public int[] twoSum(int[] nums, int target) {
+        for (int i = 0; i <= nums.length; i++) {
+            for (int j = i; j < nums.length; j++) {
+                if (nums[i] + nums[j] == target) return new int[]{i, j};
+            }
+        }
+        return new int[]{};
+    }
+}`;
+const FIXED_PYTHON = `def two_sum(nums, target):
+    seen = {}
+    for i, n in enumerate(nums):
+        if target - n in seen:
+            return [seen[target - n], i]
+        seen[n] = i`;
+const reviews = new Map<string, { status: string; at: string; raw: string }>();
+const reviewLog: string[] = [];
+room.registerTextStreamHandler("interview.review", async (reader) => {
+  const raw = await reader.readAll().catch(() => "");
+  try {
+    const update = JSON.parse(raw) as { id: string; status: string };
+    reviews.set(update.id, { status: update.status, at: ts(), raw });
+    reviewLog.push(`${ts()} ${raw}`);
+    log(`review update: ${raw}`);
+  } catch {
+    // ignore
+  }
+});
+let submitted = 0;
+const submitCode = async (code: string) => {
+  const id = `sub-${++submitted}`;
+  await room.localParticipant!.sendText(code, { topic: "interview.code", attributes: { "interview.submissionId": id } });
+  return id;
+};
+const waitReview = async (id: string, timeoutMs: number) => {
+  const end = performance.now() + timeoutMs;
+  while (performance.now() < end) {
+    const s = reviews.get(id)?.status;
+    if (s && s !== "reviewing") return s;
+    await sleep(100);
+  }
+  return "timeout";
+};
+
 await room.connect(details.serverUrl, details.participantToken, { autoSubscribe: true, dynacast: false });
 const micTrack = LocalAudioTrack.createAudioTrack("mic", mic);
 const micOpts = new TrackPublishOptions();
@@ -209,14 +255,13 @@ try {
   await room.localParticipant!.publishTrack(screenTrack, screenOpts);
   const pushScreen = setInterval(() => screen.captureFrame(screenFrame), 500);
   await sleep(4000);
-  log("candidate (chat): asks about the loop");
-  await room.localParticipant!.sendText("Can you see my screen? Is my outer loop condition right?", { topic: "lk.chat" });
-  await sleep(14000);
-  log("candidate (chat): pastes code");
-  await room.localParticipant!.sendText(
-    "def two_sum(nums, target):\n    seen = {}\n    for i, n in enumerate(nums):\n        if target - n in seen:\n            return [seen[target - n], i]\n        seen[n] = i",
-    { topic: "lk.chat" },
-  );
+  log("candidate: submits the buggy code for review");
+  const buggy = await submitCode(BUGGY_JAVA);
+  await waitReview(buggy, 40000);
+  await waitQuiet(20000);
+  log("candidate: submits a fixed version");
+  const fixed = await submitCode(FIXED_PYTHON);
+  await waitReview(fixed, 40000);
   await waitStage("wrapup", 90000);
   clearInterval(pushScreen);
   await waitStage("ended", 90000);
@@ -226,6 +271,8 @@ try {
   running = false;
   console.log("\n--- stages");
   for (const s of stageLog) console.log(s);
+  console.log("\n--- code review updates");
+  console.log(reviewLog.length ? reviewLog.join("\n") : "(none)");
   console.log("\n--- interviewer started speaking over the candidate");
   console.log(overlaps.length ? overlaps.join("\n") : "(never)");
   console.log("\n--- transcript");

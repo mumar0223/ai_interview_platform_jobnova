@@ -1,24 +1,39 @@
 import {
   ATTRIBUTES,
+  type CodeReviewUpdate,
   type CodingProblem,
   type DispatchMetadata,
   type InterviewStage,
+  MAX_CODE_CHARS,
   STAGES,
+  TOPICS,
 } from "@jobnova/shared";
 import { llm, voice } from "@livekit/agents";
 import { type RemoteParticipant, type Room, TrackSource } from "@livekit/rtc-node";
 import { z } from "zod";
+import type { CodeReview, CodeReviewer } from "./code-review.ts";
+import type { AvatarExpressions } from "./expressions.ts";
+import { fetchProblemStatement } from "./leetcode.ts";
 import { pickProblem } from "./problems.ts";
 import {
   FAREWELL_INSTRUCTIONS,
+  REVIEW_ACK_INSTRUCTIONS,
+  REVIEW_FAILED_INSTRUCTIONS,
   type StageContext,
   bridgeInstructions,
   greetingInstructions,
+  reviewResultInstructions,
   silenceInstructions,
   softDeadlineNote,
   stageInstructions,
 } from "./prompts.ts";
 import { SilenceWatch } from "./silence-watch.ts";
+
+/** A reviewed Round 3 submission (kept for the final report). */
+export type ReviewedSubmission = { code: string; review: CodeReview; at: number; reviewMs: number };
+
+/** Wait at most this long for a pause before telling the candidate what the review found. */
+const REVIEW_PAUSE_WAIT_MS = 30_000;
 
 type Logger = {
   info: (obj: object, msg: string) => void;
@@ -96,6 +111,12 @@ export class InterviewController {
   #summaries: Partial<Record<InterviewStage, string>> = {};
   #highlights: string[] = [];
   #problem?: CodingProblem;
+  /** The soft-deadline note for the current stage, once it has passed. */
+  #timeNote: string | undefined;
+  readonly #reviewer: CodeReviewer;
+  #reviewing = false;
+  #submissions: ReviewedSubmission[] = [];
+  #expressions: AvatarExpressions | null = null;
 
   constructor(opts: {
     session: voice.AgentSession;
@@ -104,10 +125,12 @@ export class InterviewController {
     durations: Record<InterviewStage, number>;
     logger: Logger;
     onFinished: () => void;
+    reviewer: CodeReviewer;
     /** LeetCode slug to always use in Round 3 (demos and tests). */
     forcedProblem?: string;
   }) {
     this.#forcedProblem = opts.forcedProblem;
+    this.#reviewer = opts.reviewer;
     this.#session = opts.session;
     this.#room = opts.room;
     this.#candidate = opts.candidate;
@@ -118,7 +141,8 @@ export class InterviewController {
     this.#silence = new SilenceWatch({
       session: this.#session,
       logger: this.#logger,
-      isPaused: () => this.#transitioning || this.#ended || this.#stageStartedAt === 0,
+      // While code is being reviewed the candidate is waiting for the interviewer, not stuck.
+      isPaused: () => this.#transitioning || this.#ended || this.#stageStartedAt === 0 || this.#reviewing,
       getContext: () => ({ stage: this.#stage, afterQuestion: this.#awaitingAnswer, micMuted: this.#micMuted() }),
       onNudge: (nudge) => {
         this.#session.generateReply({ instructions: silenceInstructions(nudge) });
@@ -154,10 +178,147 @@ export class InterviewController {
     this.#candidate_participant = participant;
   }
 
+  /** Facial expressions for the Tavus avatar (absent when running voice-only). */
+  attachExpressions(expressions: AvatarExpressions): void {
+    this.#expressions = expressions;
+  }
+
+  /** Reviewed Round 3 submissions, oldest first. */
+  get submissions(): readonly ReviewedSubmission[] {
+    return this.#submissions;
+  }
+
   dispose(): void {
     this.#ended = true;
     this.#clearTimers();
     this.#silence.dispose();
+  }
+
+  // ---- Code review ---------------------------------------------------------------------------
+
+  /**
+   * The candidate clicked "Submit for review" in Round 3. Gemini Live only watches the screen;
+   * the exact code goes to the code reviewer (Gemini Flash with thinking) together with the
+   * LeetCode statement. While it runs, the interviewer says it's reading the code. The result
+   * goes into the interviewer's instructions as private notes right away, and the interviewer
+   * talks about it at the candidate's next pause. The candidate's chat shows a short summary.
+   */
+  async submitCode(id: string, rawCode: string, from: string): Promise<void> {
+    const send = (update: CodeReviewUpdate) => this.#sendReviewUpdate(update, from);
+    const code = rawCode.replace(/\r\n/g, "\n").trim();
+    const problem = this.#problem;
+    if (this.#ended || this.#stage !== "coding" || this.#transitioning || !problem) {
+      return send({ id, status: "rejected", reason: "Code review is only available during Round 3." });
+    }
+    if (this.#reviewing) return send({ id, status: "rejected", reason: "Your previous code is still being reviewed." });
+    if (code.replace(/\s/g, "").length < 10) return send({ id, status: "rejected", reason: "That's too short to review." });
+    if (code.length > MAX_CODE_CHARS) {
+      return send({ id, status: "rejected", reason: `Keep it under ${MAX_CODE_CHARS} characters.` });
+    }
+
+    this.#reviewing = true;
+    this.#silence.reset("code submitted");
+    await send({ id, status: "reviewing" });
+    this.#logger.info({ chars: code.length, submission: this.#submissions.length + 1 }, "code submitted for review");
+    const ack = this.#acknowledgeSubmission();
+
+    const started = Date.now();
+    let review: CodeReview;
+    try {
+      const statement = await fetchProblemStatement(problem);
+      const previous = this.#submissions.at(-1);
+      review = await this.#reviewer.review({ problem, statement, code, previous });
+    } catch (error) {
+      this.#reviewing = false;
+      this.#logger.warn({ error: error instanceof Error ? error.message : String(error) }, "code review failed");
+      await send({ id, status: "failed" });
+      await ack;
+      if (this.#stillCoding() && (await this.#whenQuiet(REVIEW_PAUSE_WAIT_MS)) && this.#stillCoding()) {
+        await this.#deliver(REVIEW_FAILED_INSTRUCTIONS);
+      }
+      this.#silence.reset("review failed");
+      return;
+    }
+
+    const reviewMs = Date.now() - started;
+    this.#submissions.push({ code, review, at: started, reviewMs });
+    this.#reviewing = false;
+    this.#logger.info(
+      { verdict: review.verdict, issues: review.issues.length, time: review.timeComplexity, reviewMs },
+      "code reviewed",
+    );
+    await send({
+      id,
+      status: "done",
+      verdict: review.verdict,
+      timeComplexity: review.timeComplexity,
+      spaceComplexity: review.spaceComplexity,
+      issueCount: review.issues.filter((i) => i.kind !== "style").length,
+    });
+    if (!this.#stillCoding()) return; // time ran out meanwhile: the notes are kept for the report
+
+    // The notes go in right away, so even a reply that starts before the spoken verdict knows them.
+    await this.#refreshInstructions();
+    await ack;
+    if (!(await this.#whenQuiet(REVIEW_PAUSE_WAIT_MS)) || !this.#stillCoding()) {
+      this.#logger.info({}, "no pause to talk about the review; it stays in the notes");
+      return;
+    }
+    this.#expressions?.show(review.verdict === "correct" ? "happiness" : "neutral", "code review");
+    await this.#deliver(reviewResultInstructions(review));
+    this.#silence.reset("review delivered");
+  }
+
+  /** "Got it, let me read through this." Only when nobody is talking. */
+  async #acknowledgeSubmission(): Promise<void> {
+    if (this.#session.userState === "speaking" || this.#session.agentState !== "listening") return;
+    try {
+      await this.#session.generateReply({ instructions: REVIEW_ACK_INSTRUCTIONS }).waitForPlayout();
+    } catch (error) {
+      this.#logger.warn({ error: error instanceof Error ? error.message : String(error) }, "review acknowledgement failed");
+    }
+  }
+
+  #stillCoding(): boolean {
+    return this.#stage === "coding" && !this.#transitioning && !this.#ended;
+  }
+
+  /** Resolves true once nobody has spoken for a moment (the candidate paused, the interviewer is done). */
+  #whenQuiet(timeoutMs: number): Promise<boolean> {
+    const quiet = () => this.#session.userState !== "speaking" && this.#session.agentState === "listening";
+    return new Promise((resolve) => {
+      const started = Date.now();
+      let quietSince = 0;
+      const check = () => {
+        if (this.#ended) return resolve(false);
+        if (quiet()) {
+          quietSince ||= Date.now();
+          if (Date.now() - quietSince >= 700) return resolve(true);
+        } else {
+          quietSince = 0;
+        }
+        if (Date.now() - started >= timeoutMs) return resolve(false);
+        setTimeout(check, 100);
+      };
+      check();
+    });
+  }
+
+  async #sendReviewUpdate(update: CodeReviewUpdate, to: string): Promise<void> {
+    try {
+      await this.#room.localParticipant?.sendText(JSON.stringify(update), {
+        topic: TOPICS.codeReview,
+        destinationIdentities: [to],
+      });
+    } catch (error) {
+      this.#logger.warn({ error: error instanceof Error ? error.message : String(error) }, "failed to send review update");
+    }
+  }
+
+  async #refreshInstructions(): Promise<void> {
+    await this.#session.currentAgent.updateInstructions(
+      stageInstructions(this.#stage, this.#context(this.#stage), this.#timeNote),
+    );
   }
 
   #micMuted(): boolean {
@@ -229,6 +390,9 @@ export class InterviewController {
     if (this.#ended) return "The interview is already over.";
     if (this.#transitioning) return "You're already moving on. Continue.";
     if (this.#stage === "wrapup") return "This is the wrap-up. When you're done, call endInterview instead.";
+    if (this.#reviewing) {
+      return "You're still reading the code they just submitted. Don't move on yet; you'll get your notes on it in a moment.";
+    }
     const next = this.#nextStage();
 
     const elapsed = (Date.now() - this.#stageStartedAt) / 1000;
@@ -253,7 +417,11 @@ export class InterviewController {
   // ---- Stages --------------------------------------------------------------------------------
 
   #buildAgent(stage: InterviewStage, entry: Entry): StageAgent {
-    if (stage === "coding" && !this.#problem) this.#problem = pickProblem(this.#candidate.seniority, this.#forcedProblem);
+    if (stage === "coding" && !this.#problem) {
+      this.#problem = pickProblem(this.#candidate.seniority, this.#forcedProblem);
+      // Warm the cache so the first review doesn't wait for LeetCode.
+      void fetchProblemStatement(this.#problem);
+    }
     return new StageAgent(stage, stageInstructions(stage, this.#context(stage)), this.#tools, (agent) =>
       this.#enterStage(agent, entry),
     );
@@ -264,12 +432,14 @@ export class InterviewController {
     this.#stage = stage;
     this.#stageStartedAt = Date.now();
     this.#transitioning = false;
+    this.#timeNote = undefined;
     this.#silence.reset("new stage");
     this.#scheduleDeadlines(stage);
     await this.#publishStage(stage);
     this.#logger.info({ stage, durationSec: this.#durations[stage], entry: entry.mode }, "stage started");
 
     if (entry.mode === "start") {
+      if (this.#candidate.style !== "tough") this.#expressions?.show("happiness", "greeting");
       this.#session.generateReply({ instructions: greetingInstructions(this.#candidate) });
     } else if (entry.mode === "timer" && stage !== "intro") {
       void this.#deliver(bridgeInstructions(stage, entry.cutIn));
@@ -312,8 +482,8 @@ export class InterviewController {
     if (this.#stage !== stage || this.#transitioning || this.#ended) return;
     const secondsLeft = Math.round(this.#durations[stage] * (1 - SOFT_DEADLINE_FRACTION));
     this.#logger.info({ stage, secondsLeft }, "soft deadline: asking interviewer to wrap up");
-    const agent = this.#session.currentAgent;
-    await agent.updateInstructions(stageInstructions(stage, this.#context(stage), softDeadlineNote(secondsLeft)));
+    this.#timeNote = softDeadlineNote(secondsLeft);
+    await this.#refreshInstructions();
   }
 
   async #onHardDeadline(stage: InterviewStage): Promise<void> {
@@ -331,7 +501,7 @@ export class InterviewController {
     );
     if (this.#ended) return;
     const cutIn = !paused && this.#session.userState === "speaking";
-    if (this.#session.agentState === "speaking") this.#session.interrupt();
+    await this.#stopInterviewer();
 
     this.#recordStage(undefined, []);
     const next = this.#nextStage();
@@ -346,7 +516,7 @@ export class InterviewController {
     this.#logger.info({ by }, "interview finishing");
 
     if (by === "timer") {
-      if (this.#session.agentState === "speaking") this.#session.interrupt();
+      await this.#stopInterviewer();
       const before = this.#lastAssistantAt;
       this.#farewellPending = true;
       await this.#deliver(FAREWELL_INSTRUCTIONS);
@@ -394,7 +564,13 @@ export class InterviewController {
       highlights: this.#highlights,
       summaries: this.#summaries,
       problem: this.#problem,
+      latestReview: this.#latestReview(),
     };
+  }
+
+  #latestReview(): StageContext["latestReview"] {
+    const last = this.#submissions.at(-1);
+    return last && { code: last.code, review: last.review, number: this.#submissions.length };
   }
 
   async #publishStage(stage: InterviewStage | "ended"): Promise<void> {
@@ -407,6 +583,21 @@ export class InterviewController {
       await this.#room.localParticipant?.setAttributes(attributes);
     } catch (error) {
       this.#logger.warn({ error: error instanceof Error ? error.message : String(error) }, "failed to publish stage");
+    }
+  }
+
+  /**
+   * Stops the interviewer mid-sentence. A cut-in line is played with interruptions disabled, and
+   * `interrupt()` throws on it (which once left a stage stuck past its deadline): let that line
+   * finish instead.
+   */
+  async #stopInterviewer(): Promise<void> {
+    if (this.#session.agentState !== "speaking") return;
+    try {
+      const done = this.#session.interrupt().await;
+      await Promise.race([done, new Promise((r) => setTimeout(r, 5000))]);
+    } catch {
+      await this.#waitFor(() => this.#session.agentState !== "speaking", 10_000, true);
     }
   }
 

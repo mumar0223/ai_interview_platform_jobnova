@@ -1,11 +1,21 @@
-import { AGENT_NAME, DispatchMetadataSchema, MAX_SESSION_SEC, STAGE_DURATIONS } from "@jobnova/shared";
+import {
+  AGENT_NAME,
+  DispatchMetadataSchema,
+  MAX_CODE_CHARS,
+  MAX_SESSION_SEC,
+  STAGE_DURATIONS,
+  SUBMISSION_ID_ATTRIBUTE,
+  TOPICS,
+} from "@jobnova/shared";
 import { type JobContext, ServerOptions, cli, defineAgent, inference, log, voice } from "@livekit/agents";
 import * as google from "@livekit/agents-plugin-google";
 import * as aiCoustics from "@livekit/plugins-ai-coustics";
 import { Behavior } from "@google/genai";
 import { fileURLToPath } from "node:url";
 import { startAvatar } from "./avatar.ts";
+import { CodeReviewer } from "./code-review.ts";
 import { config } from "./config.ts";
+import { AvatarExpressions } from "./expressions.ts";
 import { fixGeminiTurnSignals } from "./gemini-turns.ts";
 import { ensureGoogleCredentials } from "./google-auth.ts";
 import { InterviewController } from "./interview.ts";
@@ -91,12 +101,27 @@ export default defineAgent({
       durations: STAGE_DURATIONS[pace],
       logger,
       onFinished: () => ctx.shutdown("interview finished"),
+      reviewer: new CodeReviewer(config.google.project, config.review),
       forcedProblem: config.codingProblem,
     });
+    const expressions = avatar
+      ? new AvatarExpressions({
+          avatar,
+          session,
+          project: config.google.project,
+          config: config.emotion,
+          style: candidate.style ?? "neutral",
+          logger,
+          getStage: () => controller.stage,
+        })
+      : null;
+    if (expressions) controller.attachExpressions(expressions);
     const vision = new CandidateVision(session, ctx.room, logger);
     ctx.addShutdownCallback(async () => {
       clearTimeout(maxSession);
       controller.dispose();
+      expressions?.dispose();
+      ctx.room.unregisterTextStreamHandler(TOPICS.codeSubmission);
       await vision.close();
     });
 
@@ -108,11 +133,16 @@ export default defineAgent({
         // background noise, other voices and leftover speaker echo before VAD, the turn
         // detector and Gemini hear it. This is what stops phantom "hello"/"thanks" turns.
         noiseCancellation: aiCoustics.audioEnhancement({ model: aiCoustics.EnhancerModel.QuailVfS }),
-        // Pasted code arrives as chat text. The default handler always interrupts first; with
-        // the Tavus avatar an interrupt with nothing playing waits 5 s for an acknowledgement
-        // that never comes, so only interrupt when the interviewer is actually talking.
+        // Typed chat on lk.chat (the UI sends code on its own topic, below). The default handler
+        // always interrupts first; with the Tavus avatar an interrupt with nothing playing waits
+        // 5 s for an acknowledgement that never comes, so only interrupt while the interviewer
+        // is talking (and never a line that can't be interrupted).
         textInputCallback: (sess, ev) => {
-          if (sess.agentState === "speaking") sess.interrupt();
+          try {
+            if (sess.agentState === "speaking") sess.interrupt();
+          } catch {
+            // the current line can't be interrupted; the reply queues behind it
+          }
           sess.generateReply({ userInput: ev.text });
         },
       },
@@ -133,6 +163,21 @@ export default defineAgent({
     const participant = await ctx.waitForParticipant();
     controller.watchCandidate(participant);
     vision.start(participant.identity);
+
+    // "Submit for review" in Round 3: the code goes to the reviewer, not into Gemini Live's chat.
+    ctx.room.registerTextStreamHandler(TOPICS.codeSubmission, (reader, { identity }) => {
+      void (async () => {
+        if (identity !== participant.identity || (reader.info.totalSize ?? 0) > MAX_CODE_CHARS * 4) {
+          await reader.close();
+          return;
+        }
+        const id = reader.info.attributes?.[SUBMISSION_ID_ATTRIBUTE] ?? reader.info.streamId;
+        const code = await reader.readAll();
+        await controller.submitCode(id.slice(0, 64), code.slice(0, MAX_CODE_CHARS + 1), identity);
+      })().catch((error: unknown) => {
+        logger.warn({ error: error instanceof Error ? error.message : String(error) }, "code submission failed");
+      });
+    });
   },
 });
 

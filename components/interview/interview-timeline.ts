@@ -1,6 +1,13 @@
 "use client";
 
-import { ATTRIBUTES, type CodingProblem, type InterviewStage, STAGES } from "@jobnova/shared";
+import {
+  ATTRIBUTES,
+  type CodeReviewUpdate,
+  type CodingProblem,
+  type InterviewStage,
+  STAGES,
+  TOPICS,
+} from "@jobnova/shared";
 import { setupTextStream } from "@livekit/components-core";
 import { useRoomContext } from "@livekit/components-react";
 import { type Participant, ParticipantEvent, ParticipantKind, type Room, RoomEvent } from "livekit-client";
@@ -35,10 +42,14 @@ if (typeof window !== "undefined") {
 
 /**
  * Skip segments with no real words: empty or punctuation-only ("..."), and the placeholders
- * Gemini sometimes emits as text instead of speaking: "<no speech>{pause}", "(No speech detected)".
+ * Gemini sometimes emits as text instead of speaking: "<no speech>{pause}", "(No speech detected)",
+ * "<!-- Empty".
  */
 function isRealSpeech(text: string): boolean {
-  const stripped = text.replace(/<[^>]*>|\{[^}]*\}|\([^)]*no speech[^)]*\)|\[[^\]]*no speech[^\]]*\]/gi, "");
+  const stripped = text.replace(
+    /<!--[\s\S]*?(-->|$)|<[^>]*>|\{[^}]*\}|\([^)]*no speech[^)]*\)|\[[^\]]*no speech[^\]]*\]/gi,
+    "",
+  );
   if (/^\W*no speech( detected)?\W*$/i.test(stripped)) return false;
   return /[\p{L}\p{N}]/u.test(stripped);
 }
@@ -51,9 +62,11 @@ export type Timeline = {
   ended: boolean;
   problem: { problem: CodingProblem; at: number } | null;
   segments: Segment[];
+  /** Latest review status per code submission id. */
+  reviews: Record<string, CodeReviewUpdate>;
 };
 
-const EMPTY: Timeline = { stages: [], ended: false, problem: null, segments: [] };
+const EMPTY: Timeline = { stages: [], ended: false, problem: null, segments: [], reviews: {} };
 
 /** How far back a candidate segment may be anchored to the moment they started speaking. */
 const SPEECH_ANCHOR_WINDOW_MS = 60_000;
@@ -118,23 +131,47 @@ class TimelineStore {
       },
       next: (streams) => {
         const now = Date.now();
-        this.#rawSegments = streams
-            .filter((s) => isRealSpeech(s.text))
-          .map((s) => {
-            const id = s.streamInfo.attributes?.["lk.segment_id"] ?? s.streamInfo.id;
-            if (!this.#firstSeen.has(id)) this.#firstSeen.set(id, now);
-            return { id, fromCandidate: s.participantInfo.identity === room.localParticipant.identity, text: s.text };
-          });
+        // Occasionally two streams carry the same segment id (a segment re-sent after an
+        // interruption); keep one entry per segment, with the latest text, where it first appeared.
+        const byId = new Map<string, { id: string; fromCandidate: boolean; text: string }>();
+        for (const s of streams) {
+          if (!isRealSpeech(s.text)) continue;
+          const id = s.streamInfo.attributes?.["lk.segment_id"] ?? s.streamInfo.id;
+          if (!this.#firstSeen.has(id)) this.#firstSeen.set(id, now);
+          byId.set(id, { id, fromCandidate: s.participantInfo.identity === room.localParticipant.identity, text: s.text });
+        }
+        this.#rawSegments = [...byId.values()];
         this.#rebuildSegments();
       },
+    });
+
+    // Code review status from the interviewer agent (Round 3).
+    room.registerTextStreamHandler(TOPICS.codeReview, (reader, { identity }) => {
+      if (room.remoteParticipants.get(identity)?.kind !== ParticipantKind.AGENT) return;
+      reader
+        .readAll()
+        .then((text) => this.#onReview(text))
+        .catch(() => {});
     });
 
     return () => {
       room.off(RoomEvent.ParticipantAttributesChanged, onAttributes);
       room.off(RoomEvent.ParticipantConnected, onConnected);
       room.localParticipant.off(ParticipantEvent.IsSpeakingChanged, onSpeaking);
+      room.unregisterTextStreamHandler(TOPICS.codeReview);
       sub.unsubscribe();
     };
+  }
+
+  #onReview(text: string): void {
+    let update: CodeReviewUpdate;
+    try {
+      update = JSON.parse(text) as CodeReviewUpdate;
+    } catch {
+      return;
+    }
+    if (typeof update?.id !== "string") return;
+    this.#emit({ ...this.#snapshot, reviews: { ...this.#snapshot.reviews, [update.id]: update } });
   }
 
   #readAgent(participant: Participant): void {
