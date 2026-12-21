@@ -3,18 +3,18 @@
  * INTERVIEW_PACE=test (short stages) and the web app, then:
  *   node scripts/flow-test.ts --intro intro.pcm [--url http://localhost:3000]
  *
+ * The candidate's audio goes the way the browser sends it (see candidate.ts): raw pieces for
+ * Gemini during their turn only, and Done to end an answer.
+ *
  * Script:
- *   intro      say a self-introduction (the interviewer should finish the stage itself)
- *   Round 1    talk non-stop past the deadline (the interviewer must cut in)
- *   Round 2    stay silent (the timer moves on without a cut-in)
+ *   intro      say a self-introduction with a 3 s pause in it, then Done (the pause must not end it)
+ *   Round 1    talk non-stop past the answer time (the interviewer must cut in)
+ *   Round 2    stay silent (the answer time runs out; the timer moves on)
  *   Round 3    share a "screen" showing buggy code, submit it for review, then submit a fix
  *   wrap-up    wait for the interview to end
  */
 import {
-  AudioFrame,
-  AudioSource,
   AudioStream,
-  LocalAudioTrack,
   LocalVideoTrack,
   type Participant,
   ParticipantKind,
@@ -29,9 +29,9 @@ import {
   VideoFrame,
   VideoSource,
 } from "@livekit/rtc-node";
-import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import sharp from "sharp";
+import { CandidateMic, RATE, pcmFrames } from "./candidate.ts";
 
 const { values: args } = parseArgs({
   options: { intro: { type: "string" }, url: { type: "string", default: "http://localhost:3000" } },
@@ -41,51 +41,11 @@ if (!args.intro) {
   process.exit(2);
 }
 
-const RATE = 16000;
-const FRAME = 320;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const t0 = performance.now();
 const ts = () => `${((performance.now() - t0) / 1000).toFixed(1).padStart(6)}s`;
 const log = (msg: string) => console.log(`${ts()}  ${msg}`);
-
-function pcmChunks(path: string, repeat = 1): Int16Array[] {
-  const buf = readFileSync(path);
-  const one = new Int16Array(buf.buffer, buf.byteOffset, Math.floor(buf.length / 2));
-  const chunks: Int16Array[] = [];
-  for (let r = 0; r < repeat; r++) {
-    for (let i = 0; i < one.length; i += FRAME) {
-      const c = new Int16Array(FRAME);
-      c.set(one.subarray(i, i + FRAME));
-      chunks.push(c);
-    }
-  }
-  return chunks;
-}
-
-// ---- Candidate mic: real-time pump that plays queued speech, else silence ------------------
-const mic = new AudioSource(RATE, 1, 100);
-let queue: Int16Array[] = [];
-let candidateSpeaking = false;
-let running = true;
-async function micPump() {
-  const silence = new Int16Array(FRAME);
-  let next = performance.now();
-  while (running) {
-    const chunk = queue.shift();
-    candidateSpeaking = chunk !== undefined;
-    await mic.captureFrame(new AudioFrame(chunk ?? silence, RATE, 1, FRAME));
-    next += 20;
-    const wait = next - performance.now();
-    if (wait > 0) await sleep(wait);
-  }
-}
-const say = (chunks: Int16Array[]) => {
-  queue = [...chunks];
-};
-const sayAndWait = async (chunks: Int16Array[]) => {
-  say(chunks);
-  while (queue.length) await sleep(50);
-};
+const pcmChunks = pcmFrames;
 
 // ---- Interviewer speech detection --------------------------------------------------------
 let interviewerSpeaking = false;
@@ -101,7 +61,9 @@ async function watchInterviewer(track: RemoteTrack) {
       lastLoud = now;
       if (!interviewerSpeaking) {
         interviewerSpeaking = true;
-        if (candidateSpeaking) overlaps.push(`${ts()} interviewer started speaking while the candidate was talking (stage ${stage})`);
+        if (mic.speaking && mic.turn?.owner === "candidate") {
+          overlaps.push(`${ts()} interviewer started speaking during the candidate's turn (stage ${stage})`);
+        }
       }
     } else if (interviewerSpeaking && now - lastLoud > 800) interviewerSpeaking = false;
   }
@@ -145,6 +107,7 @@ if (!tokenRes.ok) throw new Error(`token route returned ${tokenRes.status}: ${aw
 const details = (await tokenRes.json()) as { serverUrl: string; participantToken: string; roomName: string };
 
 const room = new Room();
+const mic = new CandidateMic(room);
 room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: unknown, p: RemoteParticipant) => {
   if (p.kind === ParticipantKind.AGENT && track.kind === TrackKind.KIND_AUDIO) void watchInterviewer(track);
 });
@@ -226,17 +189,19 @@ const waitReview = async (id: string, timeoutMs: number) => {
 };
 
 await room.connect(details.serverUrl, details.participantToken, { autoSubscribe: true, dynacast: false });
-const micTrack = LocalAudioTrack.createAudioTrack("mic", mic);
-const micOpts = new TrackPublishOptions();
-micOpts.source = TrackSource.SOURCE_MICROPHONE;
-await room.localParticipant!.publishTrack(micTrack, micOpts);
-void micPump();
+await mic.start();
 log(`joined ${details.roomName}`);
 
 const waitStage = async (s: string, timeoutMs: number) => {
   const end = performance.now() + timeoutMs;
   while (stage !== s && stage !== "ended" && performance.now() < end) await sleep(100);
   return stage === s;
+};
+/** Waits for the candidate's next turn after the current one (what "Your turn" shows in the browser). */
+const waitTurn = async (timeoutMs: number) => {
+  const after = mic.turn?.owner === "candidate" ? mic.turn.seq : (mic.turn?.seq ?? 0) - 1;
+  const end = performance.now() + timeoutMs;
+  while (!(mic.turn?.owner === "candidate" && mic.turn.seq > after) && performance.now() < end) await sleep(50);
 };
 /** Waits for the interviewer to start talking (up to 10 s), then for them to finish. */
 const waitQuiet = async (timeoutMs: number) => {
@@ -248,23 +213,25 @@ const waitQuiet = async (timeoutMs: number) => {
 
 try {
   await waitStage("intro", 60000);
-  await waitQuiet(20000); // greeting
-  log("candidate: self-introduction");
-  await sayAndWait(pcmChunks(args.intro));
+  await waitTurn(40000); // greeting
+  log("candidate: self-introduction, with a 3 s thinking pause in the middle");
+  const intro = pcmChunks(args.intro);
+  const half = Math.floor(intro.length / 2);
+  await mic.sayAndWait([...intro.slice(0, half), ...Array.from({ length: 150 }, () => new Int16Array(320)), ...intro.slice(half)]);
   await sleep(300);
-  const done = await room.localParticipant!.performRpc({ destinationIdentity: agentIdentity, method: "interview.done", payload: "" }).catch((e: unknown) => `error ${String(e)}`);
+  const done = await mic.done();
   log(`candidate: clicked Done -> ${done}`);
 
   if (!(await waitStage("experience", 60000))) throw new Error("never reached Round 1");
-  await waitQuiet(20000);
+  await waitTurn(30000);
   log("candidate: talking non-stop to force a cut-in");
-  say(pcmChunks(args.intro, 8));
+  mic.say(pcmChunks(args.intro, 8));
   await waitStage("technical", 90000);
-  queue = [];
+  mic.hush();
   log("candidate: silent through Round 2");
 
   if (!(await waitStage("coding", 90000))) throw new Error("never reached Round 3");
-  await waitQuiet(20000);
+  await waitTurn(30000);
   log("candidate: sharing screen with buggy code");
   const screen = new VideoSource(1280, 720);
   const screenFrame = await makeScreenFrame();
@@ -291,7 +258,7 @@ try {
 } catch (error) {
   log(`ERROR ${error instanceof Error ? error.message : error}`);
 } finally {
-  running = false;
+  mic.stop();
   console.log("\n--- stages");
   for (const s of stageLog) console.log(s);
   console.log("\n--- floor");
@@ -300,6 +267,9 @@ try {
   console.log(reviewLog.length ? reviewLog.join("\n") : "(none)");
   console.log("\n--- interviewer started speaking over the candidate");
   console.log(overlaps.length ? overlaps.join("\n") : "(never)");
+  console.log("\n--- audio sent for Gemini, per candidate turn");
+  console.log([...mic.sentSeconds].map(([seq, s]) => `turn ${seq}: ${s.toFixed(1)} s`).join("\n") || "(none)");
+  console.log(`pieces dropped on a slow connection: ${mic.droppedPieces}`);
   console.log("\n--- transcript");
   console.log([...segments.values()].join("\n"));
   await room.disconnect();

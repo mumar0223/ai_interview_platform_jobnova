@@ -4,30 +4,28 @@
  *
  *   node scripts/echo-test.ts --intro intro.pcm [--echo-db -18] [--delay 250] [--url http://localhost:3000]
  *
+ * The candidate's audio goes the way the browser sends it (candidate.ts): raw pieces for Gemini
+ * during their turn only, Done to end an answer, and a cut-in found by the same detector the
+ * browser runs.
+ *
  * Checks:
  *   1. Echo alone never interrupts the interviewer and never becomes a candidate answer.
  *   2. After the greeting, the candidate answers and clicks Done: the reply should start quickly.
  *   3. While the interviewer talks, the candidate cuts in at normal volume ("wait, wait"): the
- *      interviewer should stop within about half a second.
+ *      interviewer should stop within about half a second, and then hear what they said.
  */
 import {
-  AudioFrame,
-  AudioSource,
   AudioStream,
-  LocalAudioTrack,
-  type Participant,
   ParticipantKind,
   type RemoteParticipant,
   type RemoteTrack,
   Room,
   RoomEvent,
   TrackKind,
-  TrackPublishOptions,
-  TrackSource,
 } from "@livekit/rtc-node";
 import { BargeInDetector } from "@jobnova/shared";
-import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { CandidateMic, FRAME, RATE, pcmFrames } from "./candidate.ts";
 
 const { values: args } = parseArgs({
   options: {
@@ -41,61 +39,42 @@ if (!args.intro) {
   console.error("Missing --intro (16 kHz mono s16le PCM).");
   process.exit(2);
 }
-const RATE = 16000;
-const FRAME = 320; // 20 ms
 const ECHO_GAIN = 10 ** (Number(args["echo-db"]) / 20);
 const ECHO_DELAY_FRAMES = Math.round(Number(args.delay) / 20);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const t0 = performance.now();
 const ts = () => `${((performance.now() - t0) / 1000).toFixed(1).padStart(6)}s`;
 const log = (msg: string) => console.log(`${ts()}  ${msg}`);
+const speech = pcmFrames(args.intro);
 
-const speech = (() => {
-  const buf = readFileSync(args.intro);
-  const all = new Int16Array(buf.buffer, buf.byteOffset, Math.floor(buf.length / 2));
-  const chunks: Int16Array[] = [];
-  for (let i = 0; i < all.length; i += FRAME) {
-    const c = new Int16Array(FRAME);
-    c.set(all.subarray(i, i + FRAME));
-    chunks.push(c);
-  }
-  return chunks;
-})();
-
-// ---- Candidate mic = own speech (queue) + echo of the interviewer ----------------------------
-const mic = new AudioSource(RATE, 1, 100);
-let speechQueue: Int16Array[] = [];
-const echoQueue: Int16Array[] = Array.from({ length: ECHO_DELAY_FRAMES }, () => new Int16Array(FRAME));
-let echoBuffer = new Int16Array(0);
-let running = true;
-let farDb = -120;
 const dbOf = (samples: Int16Array) => {
   let s = 0;
   for (let i = 0; i < samples.length; i++) s += samples[i]! * samples[i]!;
   const rms = Math.sqrt(s / samples.length) / 32768;
   return rms > 0 ? 20 * Math.log10(rms) : -120;
 };
+
+// ---- Candidate mic = own speech + echo of the interviewer ------------------------------------
+const room = new Room();
+const echoQueue: Int16Array[] = Array.from({ length: ECHO_DELAY_FRAMES }, () => new Int16Array(FRAME));
+let echoBuffer = new Int16Array(0);
+let farDb = -120;
 // The same detector the browser runs, on the same two signals (mic and interviewer audio).
 const detector = new BargeInDetector();
 const bargeIns: number[] = [];
-async function pump() {
-  let next = performance.now();
-  while (running) {
-    const own = speechQueue.shift();
+const mic: CandidateMic = new CandidateMic(room, {
+  mix: (own) => {
     const echo = echoQueue.shift() ?? new Int16Array(FRAME);
     const out = new Int16Array(FRAME);
     for (let i = 0; i < FRAME; i++) out[i] = Math.max(-32768, Math.min(32767, (own?.[i] ?? 0) + echo[i]!));
-    const listening = turnOwner === "interviewer" && interviewerTalking;
-    if (detector.push(Date.now(), dbOf(out), farDb, 20, listening) && agentIdentity) {
+    const listening = mic.turn?.owner !== "candidate" && interviewerTalking;
+    if (detector.push(Date.now(), dbOf(out), farDb, 20, listening)) {
       bargeIns.push(performance.now());
-      void room.localParticipant!.performRpc({ destinationIdentity: agentIdentity, method: "interview.bargeIn", payload: "" }).catch(() => {});
+      void mic.bargeIn();
     }
-    await mic.captureFrame(new AudioFrame(out, RATE, 1, FRAME));
-    next += 20;
-    const wait = next - performance.now();
-    if (wait > 0) await sleep(wait);
-  }
-}
+    return out;
+  },
+});
 
 // ---- Interviewer audio: detect speech, and feed it back as echo ------------------------------
 let interviewerTalking = false;
@@ -136,8 +115,7 @@ async function listen(track: RemoteTrack) {
 // ---- Run -------------------------------------------------------------------------------------
 const segments = new Map<string, string>();
 const turns: string[] = [];
-let turnOwner = "interviewer";
-let agentIdentity = "";
+let lastOwner = "interviewer";
 const res = await fetch(`${args.url}/api/token`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
@@ -145,19 +123,14 @@ const res = await fetch(`${args.url}/api/token`, {
 });
 if (!res.ok) throw new Error(`token route returned ${res.status}`);
 const details = (await res.json()) as { serverUrl: string; participantToken: string };
-const room = new Room();
 room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _p: unknown, p: RemoteParticipant) => {
   if (p.kind === ParticipantKind.AGENT && track.kind === TrackKind.KIND_AUDIO) void listen(track);
 });
-room.on(RoomEvent.ParticipantAttributesChanged, (_c: Record<string, string>, p: Participant) => {
-  const raw = p.attributes["interview.turn"];
-  if (p.attributes["interview.stage"]) agentIdentity = p.identity;
-  if (!raw) return;
-  const turn = JSON.parse(raw) as { owner: string; seconds: number | null; seq: number };
-  if (turn.owner !== turnOwner) {
-    turnOwner = turn.owner;
-    turns.push(`${ts()} floor -> ${turn.owner}${turn.owner === "candidate" ? ` (${turn.seconds ?? "no limit"} s)` : ""}`);
-  }
+room.on(RoomEvent.ParticipantAttributesChanged, () => {
+  const turn = mic.turn;
+  if (!turn || turn.owner === lastOwner) return;
+  lastOwner = turn.owner;
+  turns.push(`${ts()} floor -> ${turn.owner}${turn.owner === "candidate" ? ` (${turn.seconds ?? "no limit"} s)` : ""}`);
 });
 room.registerTextStreamHandler("lk.transcription", async (reader, info) => {
   const text = (await reader.readAll().catch(() => "")).trim();
@@ -165,11 +138,7 @@ room.registerTextStreamHandler("lk.transcription", async (reader, info) => {
   if (text) segments.set(id, `${ts()} ${info.identity.startsWith("candidate-") ? "CANDIDATE" : "interviewer"}: ${text}`);
 });
 await room.connect(details.serverUrl, details.participantToken, { autoSubscribe: true, dynacast: false });
-const track = LocalAudioTrack.createAudioTrack("mic", mic);
-const opts = new TrackPublishOptions();
-opts.source = TrackSource.SOURCE_MICROPHONE;
-await room.localParticipant!.publishTrack(track, opts);
-void pump();
+await mic.start();
 log(`joined; echo ${args["echo-db"]} dB, ${args.delay} ms delay`);
 
 const waitFor = async (cond: () => boolean, ms: number) => {
@@ -183,20 +152,18 @@ try {
   // 1. Greeting with echo only.
   await waitFor(() => bursts.length > 0, 45000);
   log("greeting started (echo is feeding back)");
-  await waitFor(() => turnOwner === "candidate", 30000);
+  await waitFor(() => mic.turn?.owner === "candidate", 30000);
   const greeting = bursts[0]!;
   log(`floor handed to candidate; greeting lasted ${(((greeting.end ?? performance.now()) - greeting.start) / 1000).toFixed(1)} s`);
 
   // 2. Candidate answers, then clicks Done.
   await sleep(700);
   log("candidate: answers");
-  speechQueue = [...speech];
-  while (speechQueue.length) await sleep(20);
+  await mic.sayAndWait(speech);
   await sleep(400);
   const doneAt = performance.now();
   const beforeReply = bursts.length;
-  const rpc = await room.localParticipant!.performRpc({ destinationIdentity: agentIdentity, method: "interview.done", payload: "" }).catch((e: unknown) => `error: ${String(e)}`);
-  log(`candidate: clicked Done -> ${rpc}`);
+  log(`candidate: clicked Done -> ${await mic.done()}`);
   const replied = await waitFor(() => bursts.length > beforeReply, 15000);
   results.push(`reply after Done: ${replied ? Math.round(bursts[beforeReply]!.start - doneAt) + " ms" : "none within 15 s"}`);
 
@@ -205,11 +172,21 @@ try {
   if (interviewerTalking) {
     const cutAt = performance.now();
     log("candidate: barges in at normal volume");
-    speechQueue = speech.slice(0, 100); // 2 s
+    mic.say(speech.slice(0, 100)); // 2 s
     const stopped = await waitFor(() => !interviewerTalking, 4000);
     const stopMs = Math.round((bursts.at(-1)?.end ?? performance.now()) - cutAt);
     results.push(`barge-in: ${stopped ? `interviewer stopped ${stopMs} ms after the candidate started` : "interviewer kept talking"}`);
-    while (speechQueue.length) await sleep(20);
+    while (mic.queued) await sleep(20);
+    await sleep(400);
+    if (mic.turn?.owner === "candidate") {
+      const before = bursts.length;
+      const at = performance.now();
+      log(`candidate: clicked Done after the cut-in -> ${await mic.done()}`);
+      const answered = await waitFor(() => bursts.length > before, 15000);
+      results.push(`reply after the cut-in: ${answered ? Math.round(bursts[before]!.start - at) + " ms after Done" : "none within 15 s"}`);
+    } else {
+      results.push("reply after the cut-in: the floor wasn't the candidate's");
+    }
   } else {
     results.push("barge-in: skipped (the reply was too short to interrupt)");
   }
@@ -217,12 +194,13 @@ try {
   // Let the conversation continue a bit with echo only.
   await sleep(20000);
 } finally {
-  running = false;
+  mic.stop();
   const candidateLines = [...segments.values()].filter((l) => l.includes("CANDIDATE"));
   console.log("\n--- result");
   for (const r of results) console.log(r);
   console.log(`candidate transcript lines: ${candidateLines.length} (the candidate spoke twice; more means echo got through)`);
   console.log(`barge-ins sent: ${bargeIns.length} at ${bargeIns.map((t) => ((t - t0) / 1000).toFixed(1) + "s").join(", ") || "-"}; learned echo coupling ${detector.coupling.toFixed(0)} dB`);
+  console.log(`audio sent for Gemini: ${[...mic.sentSeconds].map(([seq, s]) => `turn ${seq} ${s.toFixed(1)} s`).join(", ") || "-"}`);
   console.log("\n--- floor");
   console.log(turns.join("\n"));
   console.log("\n--- interviewer speech bursts");

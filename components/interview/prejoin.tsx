@@ -14,6 +14,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { micCaptureOptions } from "./mic-settings";
 
 export type JoinChoices = {
   audioEnabled: boolean;
@@ -139,7 +140,8 @@ function usePreviewTrack<K extends "audio" | "video">(
     if (!enabled) return;
     let cancelled = false;
     let created: T | undefined;
-    const create = kind === "video" ? createLocalVideoTrack({ deviceId }) : createLocalAudioTrack({ deviceId });
+    const create =
+      kind === "video" ? createLocalVideoTrack({ deviceId }) : createLocalAudioTrack({ ...micCaptureOptions(), deviceId });
     create
       .then((t) => {
         created = t as T;

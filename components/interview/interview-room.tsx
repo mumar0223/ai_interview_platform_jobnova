@@ -13,8 +13,9 @@ import {
   VideoTrack,
 } from "@livekit/components-react";
 import { Track } from "livekit-client";
-import { AudioLines, Check, CameraOff, FileText, MonitorUp, MonitorX, PhoneOff, Unplug, VideoOff } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { AudioLines, Check, CameraOff, Download, FileText, MonitorUp, MonitorX, PhoneOff, Unplug } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -29,6 +30,7 @@ import { type Timeline, useInterviewTimeline } from "./interview-timeline";
 import { StageProgress, StageTracker } from "./stage-tracker";
 import { Transcript } from "./transcript";
 import { useBargeIn } from "./use-barge-in";
+import { useCandidateAudio } from "./use-candidate-audio";
 import { useCountdown } from "./use-interview-state";
 
 const STATE_LABEL: Record<string, string> = {
@@ -56,7 +58,15 @@ export function InterviewRoom({ onEnded, recorder }: { onEnded: () => void; reco
   const current = timeline.stages.at(-1);
   const live = state === "listening" || state === "thinking" || state === "speaking";
   const coding = current?.stage === "coding";
-  const yourTurn = timeline.turn?.owner === "candidate" && state === "listening";
+  // The turn the candidate clicked Done for: the bar goes away at once, not when the
+  // interviewer's confirmation arrives.
+  const [doneFor, setDoneFor] = useState<number | null>(null);
+  const answered = doneFor !== null && doneFor === timeline.turn?.seq;
+  // The floor is the candidate's until they click Done or their time runs out ("thinking" can
+  // show up meanwhile while Gemini follows along; it can't speak until the answer is over).
+  const yourTurn = timeline.turn?.owner === "candidate" && state !== "speaking" && !answered;
+  // The answer went to the interviewer and its reply hasn't started yet.
+  const waitingForReply = live && state !== "speaking" && (timeline.turn?.owner === "interviewer" || answered);
 
   // The interviewer said goodbye: hang up (after its last words reach the speakers) and go to the report.
   useEffect(() => {
@@ -70,23 +80,59 @@ export function InterviewRoom({ onEnded, recorder }: { onEnded: () => void; reco
     recorder.update(timeline, submissions);
   }, [recorder, timeline, submissions]);
 
+  useAvatarToast(timeline.avatarStatus);
+
   const { microphoneTrack } = useLocalParticipant();
+  const mic = microphoneTrack?.track?.mediaStreamTrack;
+  const candidateAudio = useCandidateAudio({
+    room,
+    agentIdentity: timeline.agentIdentity,
+    mic,
+    muted: !microphoneTrack || microphoneTrack.isMuted,
+    turn: timeline.turn,
+  });
   useBargeIn({
     room,
     agentIdentity: timeline.agentIdentity,
-    mic: microphoneTrack?.track?.mediaStreamTrack,
+    mic,
     interviewer: audioTrack?.publication?.track?.mediaStreamTrack,
     interviewerSpeaking: state === "speaking" && timeline.turn?.owner !== "candidate",
+    onBargeIn: candidateAudio.bargeIn,
+    onIgnored: candidateAudio.bargeInIgnored,
   });
 
+  const turnRef = useRef(timeline.turn);
+  const doneForRef = useRef<number | null>(null);
+  useEffect(() => {
+    turnRef.current = timeline.turn;
+  }, [timeline.turn]);
+
+  /** Ends the answer: its last piece of audio first, then "Done". */
   const sendDone = useCallback(async () => {
-    if (!timeline.agentIdentity) return;
+    const agent = timeline.agentIdentity;
+    const turn = turnRef.current;
+    if (!agent || turn?.owner !== "candidate" || doneForRef.current === turn.seq) return;
+    const seq = turn.seq;
+    doneForRef.current = seq;
+    setDoneFor(seq);
+    await candidateAudio.finishTurn();
     try {
-      await room.localParticipant.performRpc({ destinationIdentity: timeline.agentIdentity, method: RPC_DONE, payload: "" });
-    } catch {
-      // The interviewer will still notice the end of the answer on its own.
+      const result = await room.localParticipant.performRpc({ destinationIdentity: agent, method: RPC_DONE, payload: "" });
+      if (result !== "not_your_turn") return;
+    } catch (error) {
+      console.warn("[done] the interviewer didn't confirm Done", error);
+      // On a slow connection the reply can time out although the interviewer got it: then the
+      // floor moves on within a moment.
+      await new Promise((r) => setTimeout(r, 1000));
+      const now = turnRef.current;
+      if (now?.owner !== "candidate" || now.seq !== seq) return;
+      toast.error("Couldn't reach the interviewer", { description: "Your answer is still being recorded. Click Done again." });
     }
-  }, [room, timeline.agentIdentity]);
+    // The answer goes on: keep recording it and show the Done button again.
+    candidateAudio.resumeTurn();
+    doneForRef.current = null;
+    setDoneFor((current) => (current === seq ? null : current));
+  }, [room, timeline.agentIdentity, candidateAudio]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 lg:flex-row">
@@ -123,10 +169,9 @@ export function InterviewRoom({ onEnded, recorder }: { onEnded: () => void; reco
                     state === "speaking" ? "animate-pulse bg-foreground" : live ? "bg-foreground/60" : "bg-muted-foreground/40",
                   )}
                 />
-                {yourTurn ? "Your turn" : (STATE_LABEL[state] ?? state)}
+                {yourTurn ? "Your turn" : waitingForReply ? "Thinking" : (STATE_LABEL[state] ?? state)}
               </Badge>
             </div>
-            <AvatarNote status={timeline.avatarStatus} hasVideo={Boolean(videoTrack)} />
           </div>
           <StageTracker stage={current?.stage ?? null} startedAt={current?.at ?? null} durationSec={current?.durationSec ?? 0} />
         </div>
@@ -137,11 +182,18 @@ export function InterviewRoom({ onEnded, recorder }: { onEnded: () => void; reco
         {/* Bottom: your turn, and the call controls. */}
         <div className="absolute inset-x-0 bottom-3 flex flex-col items-center gap-2 px-3">
           <TurnBar timeline={timeline} yourTurn={yourTurn} onDone={sendDone} />
-          <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border bg-background/85 p-2 shadow-lg backdrop-blur">
+          {/* A clicked button gives up focus, so a later Space can't press it again (mic, End). */}
+          <div
+            className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border bg-background/85 p-2 shadow-lg backdrop-blur"
+            onClick={(e) => {
+              if (e.detail > 0) (e.target as HTMLElement).closest("button")?.blur();
+            }}
+          >
             <DeviceToggle device="microphone" />
             <DeviceToggle device="camera" />
             <ScreenShareButton enabled={coding} />
             <ThemeToggle />
+            {process.env.NODE_ENV === "development" && <DevRecordingButton onDownload={candidateAudio.downloadRecording} />}
             <Button variant="destructive" size="lg" onClick={() => void room.disconnect()}>
               <PhoneOff data-icon="inline-start" />
               <span className="hidden sm:inline">End interview</span>
@@ -163,33 +215,44 @@ export function InterviewRoom({ onEnded, recorder }: { onEnded: () => void; reco
   );
 }
 
+/** Typing (the code box, a text field) or choosing in an open menu: Space belongs to that. */
+function spaceBelongsTo(target: EventTarget | null): boolean {
+  const el = target instanceof HTMLElement ? target : null;
+  if (!el) return false;
+  return el.isContentEditable || Boolean(el.closest("input, textarea, select, [role=menuitem], [role=menuitemradio], [role=option]"));
+}
+
 /**
- * "Your turn" with the time the interviewer gave for this answer, and the Done button. Space
- * does the same as Done, except while typing (the code box) or on another focused control.
+ * "Your turn" with the time the interviewer gave for this answer, and the Done button. Space does
+ * the same as Done anywhere except while typing or choosing in a menu, also when a button has
+ * focus (instead of pressing that button).
  */
 function TurnBar({ timeline, yourTurn, onDone }: { timeline: Timeline; yourTurn: boolean; onDone: () => Promise<void> }) {
   const turn = timeline.turn;
   const left = useCountdown(yourTurn && turn?.seconds ? turn.at : null, turn?.seconds ?? 0);
-  const [sentFor, setSentFor] = useState<number | null>(null);
-  const sent = sentFor !== null && sentFor === turn?.seq;
 
   const done = useCallback(() => {
-    if (!yourTurn || sent || !turn) return;
-    setSentFor(turn.seq);
-    void onDone();
-  }, [yourTurn, sent, turn, onDone]);
+    if (yourTurn) void onDone();
+  }, [yourTurn, onDone]);
 
   useEffect(() => {
     if (!yourTurn) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.code !== "Space" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-      const el = e.target as HTMLElement | null;
-      if (el?.closest("input, textarea, select, button, a, [contenteditable=true], [role=menuitem], [role=menuitemradio]")) return;
+    const isSpace = (e: KeyboardEvent) => e.code === "Space" && !e.ctrlKey && !e.metaKey && !e.altKey && !spaceBelongsTo(e.target);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isSpace(e)) return;
       e.preventDefault();
-      done();
+      if (!e.repeat) done();
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    // A focused button is pressed on keyup: stop that too.
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (isSpace(e)) e.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
   }, [yourTurn, done]);
 
   if (!yourTurn) return null;
@@ -204,7 +267,7 @@ function TurnBar({ timeline, yourTurn, onDone }: { timeline: Timeline; yourTurn:
           {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
         </span>
       )}
-      <Button size="sm" className="rounded-full" onClick={done} disabled={sent}>
+      <Button size="sm" className="rounded-full" onClick={done}>
         <Check data-icon="inline-start" /> Done
         <kbd className="ml-1 hidden rounded border border-primary-foreground/30 px-1 font-sans text-[10px] sm:inline">Space</kbd>
       </Button>
@@ -235,13 +298,43 @@ function InterviewerLeft({ onReport }: { onReport: () => void }) {
   );
 }
 
-/** Why there's no avatar video, when Tavus didn't start. */
-function AvatarNote({ status, hasVideo }: { status: string | null; hasVideo: boolean }) {
-  if (hasVideo || !status || status === "ok" || status === "off") return null;
+/** Says why there's no avatar (Tavus didn't start, or it left the call), once per reason. */
+function useAvatarToast(status: string | null) {
+  const shown = useRef<string | null>(null);
+  useEffect(() => {
+    if (!status || status === "ok" || shown.current === status) return;
+    shown.current = status;
+    if (status === "off") {
+      toast("Voice only", { description: "The avatar is turned off for this interview.", duration: 6000 });
+    } else {
+      toast.warning("Avatar unavailable", {
+        description: `${status}. The interview continues with voice only.`,
+        duration: 6000,
+      });
+    }
+  }, [status]);
+}
+
+/** Development only: download what the interviewer heard from your mic (the last 20 s). */
+function DevRecordingButton({ onDownload }: { onDownload: () => boolean }) {
   return (
-    <Badge variant="outline" className="max-w-72 gap-1.5 bg-background/80 backdrop-blur">
-      <VideoOff /> <span className="truncate">Avatar unavailable: {status}</span>
-    </Badge>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            variant="outline"
+            size="icon-lg"
+            aria-label="Download what the interviewer heard"
+            onClick={() => {
+              if (!onDownload()) toast("Nothing recorded yet", { description: "Your mic audio is sent during your turns only." });
+            }}
+          />
+        }
+      >
+        <Download />
+      </TooltipTrigger>
+      <TooltipContent>Dev: download what the interviewer heard (last 20 s)</TooltipContent>
+    </Tooltip>
   );
 }
 

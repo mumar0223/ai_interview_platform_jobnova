@@ -27,7 +27,9 @@ type ClientEventSink = { sendClientEvent: (event: { type: "realtime_input"; valu
 /**
  * Sends the candidate's video to Gemini Live: the camera normally, the shared screen while
  * screen sharing is on. The LiveKit Google plugin doesn't forward video yet (its pushVideo is a
- * no-op), so frames are JPEG-encoded here and sent as realtime video input.
+ * no-op), so frames are JPEG-encoded here and sent as realtime video input. Like the reference
+ * app, frames go only while the candidate has the floor (`isListening`), together with their
+ * audio.
  *
  * Gemini Live caps audio+video sessions at 2 minutes unless context window compression is on,
  * so the realtime model must be created with contextWindowCompression.
@@ -36,16 +38,18 @@ export class CandidateVision {
   #session: voice.AgentSession;
   #room: Room;
   #logger: Logger;
+  #isListening: () => boolean;
   #streams = new Map<TrackSource, { stream: VideoStream; latest?: VideoFrame }>();
   #timer?: NodeJS.Timeout;
   #encoding = false;
   #framesSent = 0;
   #closed = false;
 
-  constructor(session: voice.AgentSession, room: Room, logger: Logger) {
+  constructor(session: voice.AgentSession, room: Room, logger: Logger, isListening: () => boolean) {
     this.#session = session;
     this.#room = room;
     this.#logger = logger;
+    this.#isListening = isListening;
   }
 
   start(candidateIdentity: string): void {
@@ -112,7 +116,7 @@ export class CandidateVision {
   }
 
   async #tick(): Promise<void> {
-    if (this.#encoding) return;
+    if (this.#encoding || !this.#isListening()) return;
     const screen = this.#streams.get(TrackSource.SOURCE_SCREENSHARE);
     const entry = screen ?? this.#streams.get(TrackSource.SOURCE_CAMERA);
     const frame = entry?.latest;

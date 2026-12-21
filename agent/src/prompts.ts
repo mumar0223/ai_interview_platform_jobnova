@@ -94,8 +94,10 @@ const VOICE_RULES = `
 const TURN_RULES = `
 # Turns
 - The call gives the floor to one person at a time. When you stop talking, the candidate's
-  microphone opens and you can't speak again until they finish their answer. They can click "Done"
-  (or press Space) when they've finished.
+  microphone opens and you hear everything they say until they click "Done" (or press Space) or
+  their time for the answer runs out. Only then do you reply, so pauses inside an answer are normal.
+- Always reply out loud, in words. Never reply with only text, a placeholder such as "<no speech>",
+  or silence. If you heard nothing or couldn't make it out, say so and ask them to repeat.
 - Never answer your own question, never fill in or finish the candidate's answer, and never treat
   your own words as theirs. If they say they don't know, say that's fine in a few words and ask a
   different question (in the coding round, offer one small hint instead). Only explain an answer if
@@ -305,16 +307,27 @@ export function timeUpNowInstructions(stage: InterviewStage): string {
 
 export const HANDOVER_RESULT = "ok";
 
-const NEXT_STAGE_PITCH: Record<Exclude<InterviewStage, "intro">, string> = {
-  experience: "ask your first question about one of their projects",
-  technical: "ask your first technical question",
-  coding: "name the problem, say the link is in their chat, and ask them to open it and share their screen",
-  wrapup: "thank them for their effort and ask if they have a quick question for you",
-};
+/**
+ * How the next part opens. The coding problem is named here: Gemini starts answering the tool
+ * result before the next part's instructions reach it, and once named another problem from the
+ * technical round ("a Rate Limiter problem" instead of Two Sum).
+ */
+function nextStagePitch(next: Exclude<InterviewStage, "intro">, problem?: CodingProblem): string {
+  switch (next) {
+    case "experience":
+      return "ask your first question about one of their projects";
+    case "technical":
+      return "ask your first technical question";
+    case "coding":
+      return `name the problem${problem ? ` ("${problem.title}", LeetCode ${problem.id})` : ""}, say the link is in their chat, and ask them to open it and share their screen`;
+    case "wrapup":
+      return "thank them for their effort and ask if they have a quick question for you";
+  }
+}
 
-export function finishStageResult(next: Exclude<InterviewStage, "intro">, transitionLine: string): string {
+export function finishStageResult(next: Exclude<InterviewStage, "intro">, transitionLine: string, problem?: CodingProblem): string {
   const line = transitionLine.trim() ? `"${transitionLine.trim()}"` : "a short transition sentence";
-  return `Moving on. Unless you already said it, say ${line} now (in the interview language); don't say it twice. Then ${NEXT_STAGE_PITCH[next]}, and call handOver.`;
+  return `Moving on. Unless you already said it, say ${line} now (in the interview language); don't say it twice. Then ${nextStagePitch(next, problem)}, and call handOver.`;
 }
 
 export function endInterviewResult(goodbye: string): string {
@@ -390,24 +403,35 @@ export function greetingInstructions(c: DispatchMetadata): string {
 }
 
 /** What the interviewer says when the timer moves to the next stage. `cutIn`: the candidate was mid-answer. */
-export function bridgeInstructions(next: Exclude<InterviewStage, "intro">, cutIn: boolean): string {
+export function bridgeInstructions(next: Exclude<InterviewStage, "intro">, cutIn: boolean, problem?: CodingProblem): string {
   const opener = cutIn
     ? `Politely cut in, because this part's time is up: start with something like "Sorry to stop you there, we need to keep moving."`
     : "Move on naturally in one short sentence, without greeting again or summarizing at length.";
-  return `${opener} Then ${NEXT_STAGE_PITCH[next]}, and call handOver.`;
+  return `${opener} Then ${nextStagePitch(next, problem)}, and call handOver.`;
 }
 
-/** The candidate's answer time ran out while they were still talking. */
-export const ANSWER_TIME_UP_CUT_IN =
-  "The candidate's time for this answer is up and they're still talking. Politely stop them in a few words (for example \"Thanks, let me stop you there\"), react briefly to what they said, then continue with your next question and call handOver.";
+/** Goes with an answer the candidate ended with "Done" when no speech was detected in it. */
+export const DONE_WITHOUT_SPEECH_NOTE =
+  "The candidate clicked Done, but no speech was detected. If you heard nothing either, ask in one short sentence whether they'd like you to repeat the question or skip it, then call handOver with about 30 seconds. If you did hear an answer, reply to it normally.";
 
-/** The candidate's answer time ran out and they never said anything. */
-export const NO_ANSWER_INSTRUCTIONS =
-  "The candidate didn't answer within the time. Kindly ask whether they'd like you to repeat or rephrase the question, or move on to another one, then call handOver with about 30 seconds.";
+/** Goes with an answer whose time ran out. */
+export function answerTimeUpNote(stage: InterviewStage, spoke: boolean, stillTalking: boolean): string {
+  if (stillTalking) {
+    return 'Their time for this answer ran out while they were still talking. Politely stop them in a few words (for example "Thanks, let me stop you there"), react briefly to what they said, then continue with your next question and call handOver.';
+  }
+  if (spoke) return "Their time for this answer ran out.";
+  return stage === "wrapup"
+    ? 'Their time ran out and no speech was detected. If you heard nothing either, call endInterview with reason "wrapup_complete" and a short, warm goodbye.'
+    : "Their time for this answer ran out and no speech was detected. If you heard nothing either, kindly ask whether they'd like you to repeat or rephrase the question, or move on to another one, then call handOver with about 30 seconds.";
+}
 
-/** The candidate clicked "Done" without saying anything. */
-export const DONE_WITHOUT_ANSWER_INSTRUCTIONS =
-  "The candidate clicked Done without saying anything. In one short sentence, ask if they'd like you to repeat the question or skip it, then call handOver with about 30 seconds.";
+/** The avatar left while the interviewer was talking: what it was saying never reached the candidate. */
+export const AVATAR_DROPPED_INSTRUCTIONS =
+  "Your video just dropped, so the candidate probably missed what you were saying. In a few words, say your video dropped and you'll carry on with audio only. Then briefly repeat your last question (or what you were saying), and call handOver.";
+
+/** The interviewer's reply to an answer came out without a sound: ask for the answer again. */
+export const ASK_TO_REPEAT_INSTRUCTIONS =
+  'You didn\'t catch the candidate\'s last answer. Out loud, in one short sentence, ask them to say it again and to click "Done" when they finish (say "Done" as it is). Then call handOver with about 60 seconds.';
 
 /** What the interviewer says after a stretch of silence. Gemini words it; this sets the intent. */
 export function silenceInstructions(n: {

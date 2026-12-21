@@ -1,30 +1,20 @@
 /**
- * End-to-end voice smoke test. Acts as a candidate over real WebRTC:
+ * End-to-end voice smoke test. Acts as a candidate over real WebRTC, sending audio the way the
+ * browser does (candidate.ts):
  *   1. gets a token from the running web app (POST /api/token), joins the room
  *   2. waits for the interviewer's greeting
- *   3. "speaks" a recorded self-introduction (raw PCM, 16 kHz mono s16le)
- *   4. measures: candidate stops -> interviewer audio starts
- *   5. interrupts the interviewer mid-reply and measures how fast it stops and replies
+ *   3. "speaks" a recorded self-introduction (raw PCM, 16 kHz mono s16le), then clicks Done
+ *   4. measures: Done -> interviewer audio starts
+ *   5. cuts in on the reply (as the browser does when it hears a voice spike) and measures how
+ *      fast the interviewer stops, then says the interrupt clip, clicks Done, and measures the reply
  *
  * Usage (web app + agent must be running):
  *   node scripts/smoke-test.ts --intro path/intro.pcm --interrupt path/interrupt.pcm [--url http://localhost:3000]
  */
-import {
-  AudioFrame,
-  AudioSource,
-  AudioStream,
-  LocalAudioTrack,
-  ParticipantKind,
-  Room,
-  RoomEvent,
-  TrackKind,
-  TrackPublishOptions,
-  TrackSource,
-  VideoStream,
-} from "@livekit/rtc-node";
+import { AudioStream, ParticipantKind, Room, RoomEvent, TrackKind, VideoStream } from "@livekit/rtc-node";
 import type { RemoteParticipant, RemoteTrack } from "@livekit/rtc-node";
-import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { CandidateMic, RATE, pcmFrames } from "./candidate.ts";
 
 const { values: args } = parseArgs({
   options: {
@@ -38,25 +28,11 @@ if (!args.intro || !args.interrupt) {
   process.exit(2);
 }
 
-const RATE = 16000;
-const FRAME = 320; // 20 ms
 const SPEECH_RMS = 400; // interviewer audio above this counts as speech
 const SILENCE_END_MS = 800; // this much quiet ends an interviewer utterance
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();
-
-function pcmChunks(path: string): Int16Array[] {
-  const buf = readFileSync(path);
-  const all = new Int16Array(buf.buffer, buf.byteOffset, Math.floor(buf.length / 2));
-  const chunks: Int16Array[] = [];
-  for (let i = 0; i < all.length; i += FRAME) {
-    const c = new Int16Array(FRAME);
-    c.set(all.subarray(i, i + FRAME));
-    chunks.push(c);
-  }
-  return chunks;
-}
 
 // ---- Interviewer speech detector -------------------------------------------------------
 type SpeechEvent = { type: "start" | "end"; t: number };
@@ -94,42 +70,6 @@ async function waitFor(type: SpeechEvent["type"], after: number, timeoutMs: numb
   return null;
 }
 
-// ---- Candidate microphone ---------------------------------------------------------------
-const source = new AudioSource(RATE, 1, 100);
-let queue: Int16Array[] = [];
-let drained: (() => void) | null = null;
-let running = true;
-
-async function micPump() {
-  const silence = new Int16Array(FRAME);
-  let next = now();
-  while (running) {
-    const chunk = queue.shift() ?? silence;
-    await source.captureFrame(new AudioFrame(chunk, RATE, 1, FRAME));
-    if (queue.length === 0 && drained) {
-      const done = drained;
-      drained = null;
-      done();
-    }
-    next += 20;
-    const wait = next - now();
-    if (wait > 0) await sleep(wait);
-  }
-}
-
-/**
- * Plays the clip in real time. Resolves with the moment the last speech frame leaves the
- * source (capture time + what is still buffered). waitForPlayout() can't be used here: the
- * pump keeps feeding silence like an open mic, so the queue never empties.
- */
-async function say(chunks: Int16Array[]): Promise<number> {
-  await new Promise<void>((resolve) => {
-    drained = resolve;
-    queue = [...chunks];
-  });
-  return now() + source.queuedDuration;
-}
-
 // ---- Run -----------------------------------------------------------------------------------
 const result: Record<string, number | string | null> = {};
 const marks: { label: string; t: number }[] = [];
@@ -143,6 +83,7 @@ if (!tokenRes.ok) throw new Error(`token route returned ${tokenRes.status}: ${aw
 const details = (await tokenRes.json()) as { serverUrl: string; participantToken: string; roomName: string };
 
 const room = new Room();
+const mic = new CandidateMic(room);
 // With an avatar, the interviewer's audio and video come from the avatar participant
 // (also kind AGENT); without one, audio comes from the agent itself.
 const video = { firstFrameAt: 0, frames: 0, width: 0, height: 0, from: "" };
@@ -177,45 +118,55 @@ room.registerTextStreamHandler("lk.transcription", async (reader, info) => {
 
 const tJoin = now();
 await room.connect(details.serverUrl, details.participantToken, { autoSubscribe: true, dynacast: false });
-const track = LocalAudioTrack.createAudioTrack("mic", source);
-const opts = new TrackPublishOptions();
-opts.source = TrackSource.SOURCE_MICROPHONE;
-await room.localParticipant!.publishTrack(track, opts);
-void micPump();
+await mic.start();
 console.log(`joined ${details.roomName}`);
+
+const waitForTurn = async (owner: "candidate" | "interviewer", timeoutMs: number) => {
+  const deadline = now() + timeoutMs;
+  while (mic.turn?.owner !== owner && now() < deadline) await sleep(20);
+  return mic.turn?.owner === owner;
+};
 
 try {
   // 1. Greeting
   const greet = await waitFor("start", tJoin, 60000);
   result.joinToGreetingMs = greet ? Math.round(greet.t - tJoin) : null;
   if (!greet) throw new Error("interviewer never spoke");
-  const greetEnd = await waitFor("end", greet.t, 30000);
+  await waitForTurn("candidate", 45000);
+  const greetEnd = speech.find((e) => e.type === "end" && e.t >= greet.t);
+  result.greetingDurationMs = greetEnd ? Math.round(greetEnd.t - greet.t) : null;
   await sleep(500);
 
-  // 2. Candidate self-introduction -> reply latency
-  const introEnd = await say(pcmChunks(args.intro));
-  marks.push({ label: "candidate intro ended", t: introEnd });
-  const reply = await waitFor("start", introEnd, 30000);
-  result.replyLatencyMs = reply ? Math.round(reply.t - introEnd) : null;
-  result.greetingDurationMs = greetEnd ? Math.round(greetEnd.t - greet.t) : null;
+  // 2. Candidate self-introduction, Done -> reply latency
+  await mic.sayAndWait(pcmFrames(args.intro));
+  await sleep(300);
+  const doneAt = now();
+  marks.push({ label: `candidate clicked Done (${await mic.done()})`, t: doneAt });
+  const reply = await waitFor("start", doneAt, 30000);
+  result.replyAfterDoneMs = reply ? Math.round(reply.t - doneAt) : null;
 
-  // 3. Barge-in 800 ms into the reply
+  // 3. Cut in 800 ms into the reply
   if (reply) {
     await sleep(Math.max(0, reply.t + 800 - now()));
     const tInterrupt = now();
-    marks.push({ label: "candidate interrupt started", t: tInterrupt });
-    const interruptEndP = say(pcmChunks(args.interrupt));
+    marks.push({ label: "candidate cuts in", t: tInterrupt });
+    mic.say(pcmFrames(args.interrupt));
+    // The browser needs ~200 ms of a voice spike to call it a cut-in.
+    await sleep(250);
+    result.bargeIn = await mic.bargeIn();
     const stopped = await waitFor("end", tInterrupt, 8000);
     result.interruptStopMs = stopped ? Math.round(stopped.t - tInterrupt) : null;
-    const interruptEnd = await interruptEndP;
-    marks.push({ label: "candidate interrupt ended", t: interruptEnd });
-    const answer = await waitFor("start", interruptEnd, 30000);
-    result.replyAfterInterruptMs = answer ? Math.round(answer.t - interruptEnd) : null;
+    while (mic.queued) await sleep(20);
+    await sleep(300);
+    const tDone = now();
+    marks.push({ label: `candidate clicked Done after the cut-in (${await mic.done()})`, t: tDone });
+    const answer = await waitFor("start", tDone, 30000);
+    result.replyAfterInterruptMs = answer ? Math.round(answer.t - tDone) : null;
     if (answer) await waitFor("end", answer.t, 30000);
   }
 } finally {
   await sleep(1500);
-  running = false;
+  mic.stop();
   result.interviewerAudioFrom = audioFrom || null;
   result.avatarVideo = video.frames
     ? `${video.width}x${video.height}, ${video.frames} frames, first at ${((video.firstFrameAt - tJoin) / 1000).toFixed(1)} s, from ${video.from}`

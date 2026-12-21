@@ -19,7 +19,6 @@
     "@livekit/agents": "1.12.1",
     "@livekit/agents-plugin-google": "1.12.1",
     "@livekit/agents-plugin-tavus": "1.12.1",
-    "@livekit/plugins-ai-coustics": "^0.3.6",
     "@livekit/rtc-node": "^1.2.4",
     "sharp": "^0.35.5",
     "zod": "^4.6.7"

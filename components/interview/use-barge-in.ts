@@ -31,6 +31,8 @@ export function useBargeIn({
   mic,
   interviewer,
   interviewerSpeaking,
+  onBargeIn,
+  onIgnored,
 }: {
   room: Room;
   agentIdentity: string | null;
@@ -38,10 +40,15 @@ export function useBargeIn({
   interviewer: MediaStreamTrack | undefined;
   /** The interviewer has the floor and is talking. */
   interviewerSpeaking: boolean;
+  /** A cut-in was detected at `at` (Date.now()), just before the interviewer is asked to stop. */
+  onBargeIn?: (at: number) => void;
+  /** The interviewer didn't take it (it was saying a line that can't be interrupted). */
+  onIgnored?: () => void;
 }) {
   const speakingRef = useRef(interviewerSpeaking);
   const stoppedAtRef = useRef(0);
   const agentRef = useRef(agentIdentity);
+  const callbacksRef = useRef({ onBargeIn, onIgnored });
 
   useEffect(() => {
     if (speakingRef.current && !interviewerSpeaking) stoppedAtRef.current = Date.now();
@@ -50,6 +57,9 @@ export function useBargeIn({
   useEffect(() => {
     agentRef.current = agentIdentity;
   }, [agentIdentity]);
+  useEffect(() => {
+    callbacksRef.current = { onBargeIn, onIgnored };
+  }, [onBargeIn, onIgnored]);
 
   useEffect(() => {
     if (!mic || !interviewer) return;
@@ -75,9 +85,13 @@ export function useBargeIn({
       const agent = agentRef.current;
       if (hit && agent && now - lastSent > COOLDOWN_MS) {
         lastSent = now;
+        callbacksRef.current.onBargeIn?.(now);
         room.localParticipant
           .performRpc({ destinationIdentity: agent, method: RPC_BARGE_IN, payload: "" })
-          .catch(() => {});
+          .then((result) => {
+            if (result !== "ok") callbacksRef.current.onIgnored?.();
+          })
+          .catch(() => callbacksRef.current.onIgnored?.());
       }
     }, FRAME_MS);
 

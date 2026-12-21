@@ -48,12 +48,12 @@ export const ATTRIBUTES = {
   problem: "interview.problem",
   /** JSON TurnState: who has the floor, and how long the candidate has to answer. */
   turn: "interview.turn",
-  /** "ok", or why the avatar isn't available (shown as a note in the call). */
+  /** "ok", "off", or why the avatar isn't available (shown as a toast in the call). */
   avatar: "interview.avatar",
 } as const;
 
 /**
- * Who may speak. While the interviewer talks, the candidate's mic is muted toward the AI
+ * Who may speak. While the interviewer talks, nothing from the candidate's mic reaches the AI
  * (only a clear voice spike interrupts it). While the candidate answers, the AI can't talk.
  * `seconds` is how long the candidate has for this answer (null: no limit), counted by the UI
  * from when it sees the change; `seq` changes on every new turn.
@@ -64,6 +64,47 @@ export type TurnState = { owner: "interviewer" | "candidate"; seconds: number | 
 export const RPC_DONE = "interview.done";
 /** RPC the candidate's browser calls when they cut in while the interviewer talks. */
 export const RPC_BARGE_IN = "interview.bargeIn";
+
+/**
+ * The candidate's microphone as Gemini hears it, recorded the way the reference app does: in the
+ * browser, 16 kHz mono 16-bit PCM in 40 ms pieces, with only the browser's own echo
+ * cancellation, noise suppression and auto gain. The pieces of one turn are sent raw (no
+ * compression) as data packets to the agent, which passes them to Gemini unchanged.
+ */
+export const MIC_AUDIO = {
+  /** Data-packet topic, browser → agent. */
+  topic: "interview.mic",
+  sampleRate: 16_000,
+  /** 40 ms at 16 kHz. */
+  chunkSamples: 640,
+} as const;
+/** Flag on the last piece of a turn, sent right before "Done". */
+export const MIC_FINAL = 1;
+const MIC_HEADER_BYTES = 8;
+/** No packet carries more than 1 s of audio. */
+const MIC_MAX_SAMPLES = 16_000;
+
+/**
+ * One piece of a turn: the turn's `TurnState.seq`, flags, then the samples. Little-endian, like
+ * the Int16Array memory of every browser and Node platform this runs on.
+ */
+export function encodeMicPacket(seq: number, flags: number, pcm: Int16Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(MIC_HEADER_BYTES + pcm.byteLength);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, seq, true);
+  view.setUint32(4, flags, true);
+  out.set(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), MIC_HEADER_BYTES);
+  return out;
+}
+
+export function decodeMicPacket(data: Uint8Array): { seq: number; flags: number; pcm: Int16Array } | null {
+  const bytes = data.byteLength - MIC_HEADER_BYTES;
+  if (bytes < 0 || bytes % 2 !== 0 || bytes / 2 > MIC_MAX_SAMPLES) return null;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  // Copied so the samples are 2-byte aligned whatever the packet's offset.
+  const samples = data.slice(MIC_HEADER_BYTES);
+  return { seq: view.getUint32(0, true), flags: view.getUint32(4, true), pcm: new Int16Array(samples.buffer, 0, bytes / 2) };
+}
 
 /**
  * Tells a candidate cutting in ("wait, wait") apart from the interviewer's own voice coming back

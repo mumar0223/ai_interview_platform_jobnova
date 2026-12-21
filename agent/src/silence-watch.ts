@@ -26,10 +26,10 @@ export type Nudge = {
  * Counts how long nobody has said anything and asks the interviewer to check in.
  *
  * "Nobody" comes from LiveKit's state: the candidate is speaking only when Silero VAD hears
- * speech (after ai-coustics noise removal), so background noise doesn't reset the counter;
- * the interviewer counts as busy while thinking or speaking. Each check-in escalates; after
- * the third, it waits until the candidate talks again. Their speech, pasted code, or a new
- * stage resets the ladder.
+ * speech, so steady background noise doesn't reset the counter; the interviewer counts as busy
+ * while thinking or speaking. Each check-in escalates; after the third, it waits until the
+ * candidate talks again. Their speech, pasted code, or a new stage resets the ladder. The
+ * controller pauses it while the candidate's answer clock runs: then the clock ends the silence.
  */
 export class SilenceWatch {
   #session: voice.AgentSession;

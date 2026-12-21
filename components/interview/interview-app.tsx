@@ -2,13 +2,15 @@
 
 import type { CandidateProfile } from "@jobnova/shared";
 import { LiveKitRoom, RoomAudioRenderer } from "@livekit/components-react";
+import type { RoomOptions } from "livekit-client";
 import { useRouter } from "next/navigation";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import type { ConnectionDetails } from "@/app/api/token/route";
 import { Spinner } from "@/components/ui/spinner";
 import { InterviewRecorder } from "./interview-recorder";
 import { InterviewRoom } from "./interview-room";
+import { micCaptureOptions } from "./mic-settings";
 import { type JoinChoices, PreJoin } from "./prejoin";
 import { SetupForm } from "./setup-form";
 
@@ -27,6 +29,9 @@ export function InterviewApp() {
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const finishedRef = useRef(false);
+  // The reference app's mic settings, also for a mic re-created after switching devices.
+  const mic = useMemo(() => micCaptureOptions(), []);
+  const roomOptions = useMemo<RoomOptions>(() => ({ audioCaptureDefaults: mic }), [mic]);
 
   async function submit(profile: CandidateProfile) {
     setBusy(true);
@@ -98,7 +103,8 @@ export function InterviewApp() {
       serverUrl={details.serverUrl}
       token={details.participantToken}
       connect
-      audio={choices.audioEnabled ? { deviceId: choices.audioDeviceId } : false}
+      options={roomOptions}
+      audio={choices.audioEnabled ? { ...mic, deviceId: choices.audioDeviceId } : false}
       video={choices.videoEnabled ? { deviceId: choices.videoDeviceId } : false}
       onDisconnected={() => {
         setStep({ name: "leaving" });

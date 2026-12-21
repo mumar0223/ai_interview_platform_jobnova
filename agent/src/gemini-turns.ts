@@ -1,3 +1,4 @@
+import { MIC_AUDIO } from "@jobnova/shared";
 import { voice } from "@livekit/agents";
 
 type ClientEvent = { type: string; value: Record<string, unknown> };
@@ -5,80 +6,76 @@ type Patchable = {
   sendClientEvent: (event: ClientEvent) => void;
   inUserActivity: boolean;
   emit: (event: string | symbol, ...args: unknown[]) => boolean;
-  /** The plugin's copy of the conversation, including replies that were generated but never played. */
-  _chatCtx?: { items: { type: string; role?: string; textContent?: string }[] };
   /** generateReply's wait for Gemini to start a generation. */
   pendingGenerationFut?: { done: boolean; reject: (error: Error) => void };
+  /** Called for every (re)connection to Gemini Live. */
+  buildConnectConfig?: (...args: unknown[]) => unknown;
   [PATCHED]?: true;
 };
 
 const words = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter(Boolean);
 
-/** True when `heard` is (nearly) a copy of one of the interviewer's recent replies. */
-function echoesInterviewer(heard: string, ctx: Patchable["_chatCtx"]): boolean {
+/** True when `heard` is (nearly) a copy of one of `recent`. */
+function copiesAny(heard: string, recent: string[]): boolean {
   const h = words(heard);
-  if (h.length < 6 || !ctx) return false;
-  const recent = ctx.items.filter((i) => i.type === "message" && i.role === "assistant").slice(-4);
-  return recent.some((item) => {
-    const said = new Set(words(item.textContent ?? ""));
+  if (h.length < 6) return false;
+  return recent.some((text) => {
+    const said = new Set(words(text));
     const shared = h.filter((w) => said.has(w)).length;
     return shared / h.length >= 0.85;
   });
 }
+const keepLast = (list: string[], text: string) => {
+  list.push(text);
+  if (list.length > 4) list.shift();
+};
 const PATCHED = Symbol("jobnova.geminiTurnsPatched");
 
-export type GeminiTurnHooks = {
-  /** Replays audio (16 kHz mono) as if it had just been heard, before the next turn opens. */
-  injectAudio: (pcm: Int16Array) => void;
-  /** Drops audio buffered while no turn was open (it may be stale, e.g. echo). */
-  clearPreroll: () => void;
-  /**
-   * Opens the candidate's turn right now (a barge-in): tells Gemini its reply was interrupted and
-   * sends the buffered audio, so it hears the candidate from their first word.
-   */
-  beginTurn: () => void;
-};
-
-const CHUNK_SAMPLES = 800; // 50 ms at 16 kHz, like the plugin's own chunks
-
-/** Audio kept from before a turn opens (the plugin sends 50 ms chunks): 2 s. */
-const PREROLL_CHUNKS = 40;
-/** A turn LiveKit ends without having opened one still counts if speech ended this recently. */
-const SHORT_TURN_WINDOW_MS = 4000;
-/** Gemini reports what the candidate said when it replies: at most this long after they stopped. */
-const RECENT_SPEECH_MS = 12_000;
+/** Gemini reports what the candidate said during their turn or right after it: at most this late. */
+const TRANSCRIPT_GRACE_MS = 15_000;
+const MIME = `audio/pcm;rate=${MIC_AUDIO.sampleRate}`;
 const DEBUG = process.env.GEMINI_TURNS_DEBUG === "1";
 
+/** The candidate's side of the conversation with Gemini Live. */
+export type GeminiTurns = {
+  /** The candidate's turn starts: Gemini listens from now on (`activityStart`). */
+  open: () => void;
+  /** A piece of the candidate's mic audio (16 kHz mono PCM, as the browser recorded it). */
+  sendAudio: (pcm: Int16Array) => void;
+  /** The candidate's turn ends (Done, Space, or time up): the note goes in last, then Gemini replies. */
+  close: (note: string | null) => void;
+  readonly isOpen: boolean;
+};
+
 /**
- * Fixes how LiveKit's turn signals reach Gemini Live when LiveKit decides turns (Gemini's own
- * activity detection is off; the plugin sends `activityStart` / `activityEnd`). Gemini only
- * listens to audio between those two signals, so they have to be right.
+ * Turns with Gemini Live work like the reference app's hold-to-talk, except that the call decides
+ * when a turn starts and ends instead of a held button: `activityStart` when the candidate's turn
+ * opens, every piece of their mic audio while it's open, `activityEnd` when they click Done (or
+ * press Space, or their answer time runs out). Gemini's own activity detection is off, so it
+ * replies only after `activityEnd`, however long they pause in between.
  *
- * 1. Keep the start of what the candidate says. The plugin opens a turn only after 0.5 s of
- *    speech, so Gemini missed the first word ("Hi, I'm Priya" was heard as "I'm Priya"). The
- *    last 2 s of audio is kept and replayed right after `activityStart`.
- * 2. Short answers count. A quick "Yes." is shorter than 0.5 s, so the plugin never opened a
- *    turn for it and Gemini heard nothing. If LiveKit ends a turn that was never opened and the
- *    candidate just spoke, the turn is opened, the buffered audio replayed, and closed.
- * 3. Only real speech opens a turn. The plugin also sends `activityStart` when the interviewer
- *    is interrupted for other reasons (e.g. an agent handoff), which made Gemini drop the
- *    reply it was about to give. It's forwarded only while LiveKit's VAD hears the candidate.
- * 4. One reply per turn. The plugin ends a turn with `activityEnd` plus an empty "turn
- *    complete" message, and Gemini answered both (a junk "<no speech>" text, then the real
- *    reply 1–2 s later). The empty message is dropped. If it carries instructions (a cut-in),
- *    they go first inside the open turn, then `activityEnd`, so the reply follows them.
- * 5. Each plain end of a candidate turn carries a private timing note (`turnNote`), so the reply
- *    knows how much time is left. Replies with their own instructions don't get one.
- * 6. Hooks for the floor control: replay the start of a barge-in, and drop stale buffered audio.
+ * The audio is the raw 16 kHz PCM the browser records (see MIC_AUDIO), passed on unchanged. The
+ * LiveKit plugin's own input is blocked, since it would race these signals:
+ * - its copy of the mic (the call's compressed audio track, which only feeds LiveKit's voice
+ *   detector now);
+ * - its own `activityStart` / `activityEnd`, sent when the interviewer is interrupted or a reply
+ *   is requested;
+ * - camera and screen frames outside the candidate's turn (the reference app also sends frames
+ *   only while the user holds to talk).
  *
- * @param turnNote Text sent along with each finished candidate turn, or null for none.
+ * When the interviewer has to speak while the candidate's turn is open (a cut-in at time up, a
+ * check-in, a code review, a stage change), the reply's instructions go into the open turn and
+ * close it, so Gemini hears both the answer so far and the instructions before it replies.
+ *
+ * @param dropReply True when a reply Gemini starts by itself right now shouldn't play (filler after handOver).
+ * @param silentTurn True when the candidate's latest turn had no sound at all, so nothing Gemini
+ *   "heard" in it can be theirs.
  */
-export function fixGeminiTurnSignals(
+export function connectGeminiTurns(
   session: voice.AgentSession,
-  turnNote?: () => string | null,
-  /** True when a reply Gemini starts by itself right now shouldn't play (filler after handOver). */
   dropReply?: () => boolean,
-): GeminiTurnHooks | null {
+  silentTurn?: () => boolean,
+): GeminiTurns | null {
   let rt: Patchable | undefined;
   try {
     rt = session.currentAgent.getActivityOrThrow().realtimeLLMSession as unknown as Patchable;
@@ -88,191 +85,155 @@ export function fixGeminiTurnSignals(
   if (!rt || typeof rt.sendClientEvent !== "function" || rt[PATCHED]) return null;
   const target = rt;
   const rawSend = target.sendClientEvent.bind(target);
+  const stamp = () => new Date().toISOString().slice(11, 23);
   const send = (event: ClientEvent) => {
-    if (DEBUG && !(event.value?.audio !== undefined || event.value?.video !== undefined)) {
+    if (DEBUG && event.value?.audio === undefined && event.value?.video === undefined) {
       const v = event.value ?? {};
       const kind = event.type === "realtime_input" ? Object.keys(v).join(",") : `${event.type}(turns=${((v.turns as unknown[]) ?? []).length},complete=${String(v.turnComplete)})`;
-      console.log(`[gemini-turns] ${new Date().toISOString().slice(11, 23)}   ->gemini ${kind}`);
+      console.log(`[gemini-turns] ${stamp()}   ->gemini ${kind}`);
     }
     rawSend(event);
   };
 
-  let activityOpen = false;
-  let pendingContent = false;
-  let heldEnd: ClientEvent | null = null;
-  const preroll: ClientEvent[] = [];
-  let lastSpeechAt = 0;
-  /** The candidate spoke since the last turn Gemini heard (too briefly for the plugin to open one). */
-  let unheardSpeech = false;
-  session.on(voice.AgentSessionEventTypes.UserStateChanged, (ev) => {
-    if (ev.newState === "speaking" || ev.oldState === "speaking") lastSpeechAt = Date.now();
-    if (ev.newState === "speaking") unheardSpeech = true;
-  });
-
-  /** Sends the held activityEnd; for a plain end of the candidate's turn, the timing note goes first. */
-  const flushEnd = (withNote = false) => {
-    if (!heldEnd) return;
-    const note = withNote ? turnNote?.() : null;
-    if (note) send({ type: "content", value: { turns: [{ role: "user", parts: [{ text: note }] }], turnComplete: false } });
-    send(heldEnd);
-    heldEnd = null;
+  let open = false;
+  // The plugin's own flag follows ours: it then waits for the turn to end before reconnecting
+  // on Gemini's "go away", and never opens or closes a turn of its own.
+  const setOpen = (value: boolean) => {
+    open = value;
+    target.inUserActivity = value;
   };
-  const openTurn = () => {
-    activityOpen = true;
-    unheardSpeech = false;
-    send({ type: "realtime_input", value: { activityStart: {} } });
-    for (const chunk of preroll.splice(0)) send(chunk);
+  /** Whether any audio went into the open turn. */
+  let heardAudio = false;
+  /** When the candidate's turn last opened or closed. */
+  let lastTurnAt = 0;
+  // Vertex closes the whole session (1007 "No audio present in the turn.") when a turn ends
+  // without any audio in it: their mic was muted, or the interviewer took the floor before the
+  // first piece arrived. A moment of silence keeps the turn valid.
+  const SILENCE = Buffer.alloc((MIC_AUDIO.sampleRate / 1000) * 200 * 2).toString("base64");
+  const endTurn = () => {
+    if (!heardAudio) rawSend({ type: "realtime_input", value: { audio: { mimeType: MIME, data: SILENCE } } });
+    send({ type: "realtime_input", value: { activityEnd: {} } });
   };
 
   target.sendClientEvent = (event: ClientEvent) => {
     const value = event.value ?? {};
-    const isInput = event.type === "realtime_input";
-    if (DEBUG && !(isInput && (value.audio !== undefined || value.video !== undefined))) {
-      const kind = isInput ? Object.keys(value).join(",") : `${event.type}(turns=${((value.turns as unknown[]) ?? []).length},complete=${String(value.turnComplete)})`;
-      console.log(`[gemini-turns] ${new Date().toISOString().slice(11, 23)} plugin->${kind} open=${activityOpen} user=${session.userState} agent=${session.agentState} unheard=${unheardSpeech} held=${Boolean(heldEnd)}`);
+    if (DEBUG && !(event.type === "realtime_input" && (value.audio !== undefined || value.video !== undefined))) {
+      const kind = event.type === "realtime_input" ? Object.keys(value).join(",") : `${event.type}(turns=${((value.turns as unknown[]) ?? []).length},complete=${String(value.turnComplete)})`;
+      console.log(`[gemini-turns] ${stamp()} plugin->${kind} open=${open} agent=${session.agentState}`);
     }
 
-    if (isInput && value.audio !== undefined && !activityOpen) {
-      preroll.push(event);
-      if (preroll.length > PREROLL_CHUNKS) preroll.shift();
-      return; // Gemini ignores audio outside a turn anyway
-    }
-
-    if (isInput && value.activityStart !== undefined) {
-      flushEnd();
-      if (activityOpen) return;
-      if (session.userState !== "speaking") {
-        target.inUserActivity = false; // not real speech: let the plugin open one later
+    if (event.type === "realtime_input") {
+      if (value.audio !== undefined || value.mediaChunks !== undefined) return;
+      if (value.activityStart !== undefined || value.activityEnd !== undefined) {
+        target.inUserActivity = open;
         return;
       }
-      openTurn();
+      if (value.video !== undefined && !open) return;
+      send(event);
       return;
     }
 
-    if (isInput && value.activityEnd !== undefined) {
-      flushEnd();
-      if (!activityOpen) return;
-      activityOpen = false;
-      heldEnd = event;
-      // generateReply sends its content message synchronously right after activityEnd; if none
-      // comes, this was a plain end of the candidate's turn.
-      queueMicrotask(() => flushEnd(true));
-      return;
-    }
-
-    if (event.type === "content") {
+    // Content without turnComplete only adds context (new instructions, chat history) and passes
+    // as is, also inside an open turn. With turnComplete it asks for a reply.
+    if (event.type === "content" && value.turnComplete === true) {
       const turns = (value.turns as unknown[] | undefined) ?? [];
-      if (turns.length > 0 && value.turnComplete === false) {
-        // Context added without asking for a reply yet (e.g. pasted code in the chat): the
-        // empty "turn complete" that follows is the reply request and must go through.
-        pendingContent = true;
-        flushEnd();
-        send(event);
+      if (open) {
+        setOpen(false);
+        lastTurnAt = Date.now();
+        if (turns.length > 0) send({ ...event, value: { ...value, turnComplete: false } });
+        endTurn();
         return;
       }
-      if (turns.length === 0 && value.turnComplete === true && pendingContent && !heldEnd) {
-        pendingContent = false;
-        send(event);
-        return;
-      }
-      if (heldEnd) {
-        pendingContent = false;
-        if (turns.length === 0) {
-          flushEnd(true); // activityEnd alone asks for the reply
-          return;
-        }
-        send({ ...event, value: { ...value, turnComplete: false } });
-        flushEnd();
-        return;
-      }
-      if (turns.length > 0) pendingContent = false; // a content turn with turnComplete asks itself
-      if (turns.length === 0 && value.turnComplete === true && activityOpen) {
-        // A turn opened by beginTurn (barge-in) that the plugin never knew about: close it here.
-        activityOpen = false;
-        heldEnd = { type: "realtime_input", value: { activityEnd: {} } };
-        flushEnd(true);
-        return;
-      }
-      if (turns.length === 0 && value.turnComplete === true) {
-        // Only for speech Gemini hasn't heard yet: generateReply also sends an empty "turn
-        // complete" (after a tool, a handoff), and replaying old audio then made Gemini think the
-        // candidate spoke, cutting off the interviewer's own line.
-        if (unheardSpeech && Date.now() - lastSpeechAt < SHORT_TURN_WINDOW_MS && preroll.length >= 4) {
-          // LiveKit ended a turn that was too short to open one: open it now with the buffered
-          // audio so Gemini hears the answer, and let activityEnd request the reply.
-          openTurn();
-          activityOpen = false;
-          heldEnd = { type: "realtime_input", value: { activityEnd: {} } };
-          flushEnd(true);
-        }
-        // Otherwise there's nothing new for Gemini to answer (right after a tool call or handoff,
-        // or after a cut-in muted the mic); an empty "turn complete" only produced a "(No speech
-        // detected)" reply. Gemini answers a tool result by itself. LiveKit is still waiting for
-        // this request to start a generation, though, and waited 5 s for it (the gap after
-        // finishStage): end that wait now.
-        else {
-          const fut = target.pendingGenerationFut;
-          if (fut && !fut.done) {
-            target.pendingGenerationFut = undefined;
-            fut.reject(new Error("nothing new for Gemini to answer; it replies to tool results by itself"));
-          }
+      if (turns.length === 0) {
+        // An empty "reply now" (after a tool call or a handoff): Gemini already answers tool
+        // results by itself, and an empty request only produced a "(No speech detected)" reply.
+        // LiveKit still waits for it to start a generation (5 s, the gap after finishStage): end
+        // that wait now.
+        const fut = target.pendingGenerationFut;
+        if (fut && !fut.done) {
+          target.pendingGenerationFut = undefined;
+          fut.reject(new Error("nothing new for Gemini to answer; it replies to tool results by itself"));
         }
         return;
       }
     }
-
-    flushEnd();
     send(event);
   };
 
-  const hooks: GeminiTurnHooks = {
-    injectAudio: (pcm) => {
-      if (activityOpen) return;
-      for (let i = 0; i < pcm.length; i += CHUNK_SAMPLES) {
-        const chunk = pcm.subarray(i, i + CHUNK_SAMPLES);
-        const data = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString("base64");
-        preroll.push({ type: "realtime_input", value: { audio: { mimeType: "audio/pcm", data } } });
-        if (preroll.length > PREROLL_CHUNKS) preroll.shift();
-      }
+  const turns: GeminiTurns = {
+    open: () => {
+      if (open) return;
+      setOpen(true);
+      heardAudio = false;
+      lastTurnAt = Date.now();
+      send({ type: "realtime_input", value: { activityStart: {} } });
     },
-    clearPreroll: () => {
-      preroll.length = 0;
+    sendAudio: (pcm) => {
+      if (!open || pcm.length === 0) return;
+      heardAudio = true;
+      const data = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString("base64");
+      rawSend({ type: "realtime_input", value: { audio: { mimeType: MIME, data } } });
     },
-    beginTurn: () => {
-      flushEnd();
-      if (activityOpen) return;
-      openTurn();
-      // So the plugin ends this turn itself (activityEnd) when LiveKit decides the candidate is done.
-      target.inUserActivity = true;
+    close: (note) => {
+      if (!open) return;
+      setOpen(false);
+      lastTurnAt = Date.now();
+      if (note) send({ type: "content", value: { turns: [{ role: "user", parts: [{ text: note }] }], turnComplete: false } });
+      endTurn();
+    },
+    get isOpen() {
+      return open;
     },
   };
 
-  // 7. Gemini sometimes reports the interviewer's own interrupted reply as the candidate's
-  //    input transcription (seen when a bridge line was cut before it played, with the
-  //    candidate silent). It then showed up as "You" in the transcript. Drop such echoes.
-  //    Also drop "candidate" transcripts that arrive when the candidate hasn't spoken at all lately:
-  //    with their audio off toward the AI while it talks, those can only be Gemini's own words.
-  // 8. When Gemini starts a reply by itself (its line after a tool result, e.g. the transition
-  //    after finishStage), the plugin reports "input speech started" as if the candidate had
-  //    spoken. LiveKit then marked the candidate as speaking, interrupted the interviewer, and the
-  //    interrupt sent Gemini an activityStart that cut the line off after one word ("Let's").
-  //    LiveKit's VAD is what hears the candidate, so that event only passes when it does.
-  // 9. Gemini answers every tool result. After handOver that answer is filler ("The microphone is
-  //    open.") over the candidate's turn: LiveKit never hears about that generation, so it isn't
-  //    played or shown.
+  // - "Input speech started": the plugin reports it whenever Gemini starts a reply by itself (its
+  //   line after a tool result, or its first words of input transcription), and LiveKit would
+  //   take it as the candidate interrupting the interviewer. Cutting in is the browser's job.
+  // - Gemini answers every tool result. After handOver that answer is filler ("The microphone is
+  //   open.") over the candidate's turn: LiveKit never hears about that generation, so it isn't
+  //   played or shown.
+  // - Gemini sometimes reports the interviewer's own interrupted reply as the candidate's words;
+  //   and words "heard" long after the candidate's turn can only be Gemini's own. Both are dropped.
+  // A new connection (Gemini asked the plugin to reconnect, or the old one failed) starts outside
+  // any turn: if the candidate's turn is open, open it again there. Long turns (coding) make this
+  // likely in a 20-minute interview.
+  const build = target.buildConnectConfig;
+  if (typeof build === "function") {
+    target.buildConnectConfig = (...args: unknown[]) => {
+      const config = build.apply(target, args);
+      // (The first connection is made before any turn opens.)
+      if (open) {
+        heardAudio = false;
+        send({ type: "realtime_input", value: { activityStart: {} } });
+      }
+      return config;
+    };
+  }
+
+  // Kept here: the plugin's copy of the conversation starts empty at every stage handoff.
+  const interviewerSaid: string[] = [];
+  const candidateSaid: string[] = [];
+  session.on(voice.AgentSessionEventTypes.ConversationItemAdded, ({ item }) => {
+    if (item.type === "message" && item.role === "assistant" && item.textContent) keepLast(interviewerSaid, item.textContent);
+  });
+
   const emit = target.emit.bind(target);
   target.emit = (event, ...args) => {
-    if (event === "input_speech_started" && session.userState !== "speaking") return false;
+    if (event === "input_speech_started") return false;
     if (event === "generation_created" && !(args[0] as { userInitiated?: boolean } | undefined)?.userInitiated && dropReply?.()) {
       return false;
     }
     if (event === "input_audio_transcription_completed") {
-      const transcript = (args[0] as { transcript?: string } | undefined)?.transcript ?? "";
-      if (echoesInterviewer(transcript, target._chatCtx)) return false;
-      if (Date.now() - lastSpeechAt > RECENT_SPEECH_MS && session.userState !== "speaking") return false;
+      const { transcript = "", isFinal = false } = (args[0] as { transcript?: string; isFinal?: boolean } | undefined) ?? {};
+      // In turns with no sound in them, Gemini reported the interviewer's last line, or the
+      // candidate's earlier answer word for word, as what the candidate just said.
+      if (silentTurn?.()) return false;
+      if (copiesAny(transcript, interviewerSaid) || copiesAny(transcript, candidateSaid)) return false;
+      if (!open && Date.now() - lastTurnAt > TRANSCRIPT_GRACE_MS) return false;
+      if (isFinal) keepLast(candidateSaid, transcript);
     }
     return emit(event, ...args);
   };
   target[PATCHED] = true;
-  return hooks;
+  return turns;
 }

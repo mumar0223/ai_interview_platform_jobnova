@@ -5,22 +5,24 @@ import {
   INTERVIEW_LANGUAGES,
   MAX_CODE_CHARS,
   MAX_SESSION_SEC,
+  MIC_AUDIO,
   RPC_BARGE_IN,
   RPC_DONE,
   STAGE_DURATIONS,
   SUBMISSION_ID_ATTRIBUTE,
   TOPICS,
+  decodeMicPacket,
 } from "@jobnova/shared";
-import { type JobContext, ServerOptions, cli, defineAgent, inference, log, voice } from "@livekit/agents";
+import { type JobContext, ServerOptions, cli, defineAgent, log, voice } from "@livekit/agents";
 import * as google from "@livekit/agents-plugin-google";
-import * as aiCoustics from "@livekit/plugins-ai-coustics";
 import { Behavior } from "@google/genai";
+import { type RemoteParticipant, RoomEvent } from "@livekit/rtc-node";
 import { fileURLToPath } from "node:url";
-import { startAvatar } from "./avatar.ts";
+import { continueWithoutAvatar, startAvatar } from "./avatar.ts";
 import { CodeReviewer } from "./code-review.ts";
 import { config } from "./config.ts";
 import { AvatarExpressions } from "./expressions.ts";
-import { fixGeminiTurnSignals } from "./gemini-turns.ts";
+import { connectGeminiTurns } from "./gemini-turns.ts";
 import { ensureGoogleCredentials } from "./google-auth.ts";
 import { InterviewController } from "./interview.ts";
 import { attachSessionLogging } from "./session-logging.ts";
@@ -61,46 +63,41 @@ export default defineAgent({
         // The plugin defaults 3.8 models to NON_BLOCKING tools, whose `willContinue` responses
         // Vertex rejects (closes the session with 1007). BLOCKING works on Vertex.
         toolBehavior: Behavior.BLOCKING,
-        // No proactivity: with LiveKit deciding turns, Gemini's "stay silent" mode answered
-        // finished turns with a literal "<no speech>" instead of speaking.
+        // No proactivity: Gemini's "stay silent" mode answered finished turns with a literal
+        // "<no speech>" instead of speaking.
         // Audio+video sessions are capped at 2 minutes without compression.
         contextWindowCompression: { slidingWindow: {} },
         // Gemini's own turn detection only counts silence, so a thinking pause ended the
-        // candidate's turn (even at 1.5 s it cut a hesitant answer twice). LiveKit decides
-        // turns instead (below) and tells Gemini when one starts and ends.
+        // candidate's turn. The call decides turns instead and tells Gemini when one starts and
+        // ends (gemini-turns.ts), like the reference app's hold-to-talk.
         realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
       }),
-      // Gemini still hears the candidate's raw audio (no speech-to-text in between). LiveKit
-      // only decides when they're done: Silero VAD finds speech, and LiveKit's multimodal turn
-      // detector listens to how they speak (trailing "and…", pitch, rhythm) to tell a thinking
-      // pause from the end of an answer.
-      turnHandling: {
-        turnDetection: new inference.TurnDetector(),
-        // Quick when the answer is clearly over, up to TURN_PATIENCE_MS (default 4 s) of
-        // patience mid-thought; adapts to the candidate's pace over the interview. The candidate
-        // can always end an answer right away with "Done".
-        endpointing: { mode: "dynamic", minDelay: 400, maxDelay: config.turnPatienceMs },
-        // The candidate's audio is off toward the AI while it talks (see floor.ts), so these only
-        // matter in the moment right after a barge-in. No pause-and-resume: the Tavus avatar
-        // output doesn't handle pausing, and its playback fell tens of seconds behind.
-        interruption: { mode: "adaptive", minDuration: 500, resumeFalseInterruption: false },
-      },
+      // Turn-based: the candidate's turn ends only with Done (or Space) or when their answer time
+      // runs out (floor.ts), never because LiveKit thinks they've finished. LiveKit's voice
+      // detector still runs on the call's audio, only to know whether they're speaking.
+      turnHandling: { turnDetection: "manual" },
     });
     attachSessionLogging(session, logger);
 
     // End the job when the session ends (candidate left, error, or the hard cap below).
+    let closing = false;
+    const shutdown = (reason: string) => {
+      closing = true;
+      ctx.shutdown(reason);
+    };
     session.on(voice.AgentSessionEventTypes.Close, (ev) => {
       logger.info({ reason: ev.reason }, "session closed");
-      ctx.shutdown("session closed");
+      shutdown("session closed");
     });
     const maxSession = setTimeout(() => {
       logger.warn({ maxSessionSec: MAX_SESSION_SEC }, "max session length reached");
-      ctx.shutdown("max session length");
+      shutdown("max session length");
     }, MAX_SESSION_SEC * 1000);
 
     await ctx.connect();
-    const { avatar, status: avatarStatus } = await startAvatar(session, ctx.room, config.tavus, logger);
-    // The call shows a note when the avatar is unavailable, with the reason.
+    const started = await startAvatar(session, ctx.room, config.tavus, logger, ctx, config.livekit.url);
+    const { avatar, status: avatarStatus } = started;
+    // The call shows a toast when the avatar is unavailable, with the reason.
     void ctx.room.localParticipant?.setAttributes({ [ATTRIBUTES.avatar]: avatarStatus }).catch(() => {});
 
     const controller = new InterviewController({
@@ -109,7 +106,7 @@ export default defineAgent({
       candidate,
       durations: STAGE_DURATIONS[pace],
       logger,
-      onFinished: () => ctx.shutdown("interview finished"),
+      onFinished: () => shutdown("interview finished"),
       reviewer: new CodeReviewer(config.google.project, config.review),
       floor: config.floor,
       forcedProblem: config.codingProblem,
@@ -126,8 +123,30 @@ export default defineAgent({
         })
       : null;
     if (expressions) controller.attachExpressions(expressions);
-    const vision = new CandidateVision(session, ctx.room, logger);
+
+    // The avatar leaves mid-call (Tavus minutes ran out, a crash): carry on with voice only.
+    const { output: avatarOutput, identity: avatarIdentity } = started;
+    if (avatarOutput && avatarIdentity) {
+      const onAvatarLeft = (p: RemoteParticipant) => {
+        if (p.identity !== avatarIdentity) return;
+        ctx.room.off(RoomEvent.ParticipantDisconnected, onAvatarLeft);
+        if (closing) return;
+        const reason = "The avatar left the call";
+        logger.warn({ identity: avatarIdentity }, "avatar left; continuing voice-only");
+        expressions?.dispose();
+        const midLine = session.agentState === "speaking";
+        const roomOutput = continueWithoutAvatar(ctx.room, avatarOutput, logger);
+        ctx.addShutdownCallback(() => roomOutput.close());
+        void ctx.room.localParticipant?.setAttributes({ [ATTRIBUTES.avatar]: reason }).catch(() => {});
+        if (midLine) void controller.avatarLeft();
+      };
+      ctx.room.on(RoomEvent.ParticipantDisconnected, onAvatarLeft);
+    }
+
+    // Camera and screen frames go to Gemini during the candidate's turn only, with their audio.
+    const vision = new CandidateVision(session, ctx.room, logger, () => controller.floor.owner === "candidate");
     ctx.addShutdownCallback(async () => {
+      closing = true;
       clearTimeout(maxSession);
       controller.dispose();
       expressions?.dispose();
@@ -141,10 +160,8 @@ export default defineAgent({
       agent: controller.firstAgent(),
       room: ctx.room,
       inputOptions: {
-        // ai-coustics Voice Focus (LiveKit Cloud): keeps the dominant speaker and removes
-        // background noise, other voices and leftover speaker echo before VAD, the turn
-        // detector and Gemini hear it. This is what stops phantom "hello"/"thanks" turns.
-        noiseCancellation: aiCoustics.audioEnhancement({ model: aiCoustics.EnhancerModel.QuailVfS }),
+        // No noise filter: Gemini gets the browser's own mic audio as it is (see MIC_AUDIO), and
+        // noise can't end or interrupt a turn any more.
         // Typed chat on lk.chat (the UI sends code on its own topic, below). The default handler
         // always interrupts first; with the Tavus avatar an interrupt with nothing playing waits
         // 5 s for an acknowledgement that never comes, so only interrupt while the interviewer
@@ -155,19 +172,21 @@ export default defineAgent({
           } catch {
             // the current line can't be interrupted; the reply queues behind it
           }
+          // A typed message ends the candidate's turn like Done; the reply answers it.
+          controller.floor.yieldToInterviewer("typed message");
           sess.generateReply({ userInput: ev.text });
         },
       },
     });
-    // The interviewer speaks first; the candidate's audio stays off toward the AI until it's done.
+    // The interviewer speaks first; nothing from the candidate reaches the AI until it's done.
     controller.floor.start();
-    const geminiHooks = fixGeminiTurnSignals(
+    const gemini = connectGeminiTurns(
       session,
-      () => controller.turnNote(),
       () => controller.floor.isFillerNow(),
+      () => controller.floor.silentTurn,
     );
-    if (geminiHooks) controller.floor.connectGemini(geminiHooks);
-    else logger.warn({}, "couldn't patch the Gemini session; turn signals and timing notes are off");
+    if (gemini) controller.floor.connectGemini(gemini);
+    else logger.error({}, "couldn't connect to the Gemini session; the candidate won't be heard");
     logger.info(
       {
         room: ctx.room.name,
@@ -184,6 +203,13 @@ export default defineAgent({
     const participant = await ctx.waitForParticipant();
     controller.watchCandidate(participant);
     vision.start(participant.identity);
+
+    // The candidate's mic for Gemini: raw 16 kHz pieces their browser records during their turn.
+    ctx.room.on(RoomEvent.DataReceived, (payload, from, _kind, topic) => {
+      if (topic !== MIC_AUDIO.topic || from?.identity !== participant.identity) return;
+      const packet = decodeMicPacket(payload);
+      if (packet) controller.floor.candidateAudio(packet);
+    });
 
     // "Done" button / Space in the candidate's browser: they've finished their answer.
     ctx.room.localParticipant?.registerRpcMethod(RPC_DONE, async (data) => {

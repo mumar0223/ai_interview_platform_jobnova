@@ -17,14 +17,15 @@ import { type AnswerTimeUp, FloorControl } from "./floor.ts";
 import { fetchProblemStatement } from "./leetcode.ts";
 import { pickProblem } from "./problems.ts";
 import {
-  ANSWER_TIME_UP_CUT_IN,
-  DONE_WITHOUT_ANSWER_INSTRUCTIONS,
+  ASK_TO_REPEAT_INSTRUCTIONS,
+  AVATAR_DROPPED_INSTRUCTIONS,
+  DONE_WITHOUT_SPEECH_NOTE,
   FAREWELL_INSTRUCTIONS,
   HANDOVER_RESULT,
-  NO_ANSWER_INSTRUCTIONS,
   REVIEW_ACK_INSTRUCTIONS,
   REVIEW_FAILED_INSTRUCTIONS,
   type StageContext,
+  answerTimeUpNote,
   bridgeInstructions,
   endInterviewResult,
   finishStageResult,
@@ -131,6 +132,8 @@ export class InterviewController {
   #awaitingAnswer = false;
   #lastAssistantAt = 0;
   #lastAssistantComplete = true;
+  /** Interviewer lines (speech handles) created so far. */
+  #linesCreated = 0;
   #farewellPending = false;
   #timers: NodeJS.Timeout[] = [];
   #summaries: Partial<Record<InterviewStage, string>> = {};
@@ -142,8 +145,6 @@ export class InterviewController {
   #debtSec = 0;
   /** The latest time note kept in the instructions (50%, 80%, time up). */
   #timeNote: string | undefined;
-  /** Said once with the next timing note (e.g. "their answer time ran out"). */
-  #turnNoteExtra: string | undefined;
   readonly #reviewer: CodeReviewer;
   #reviewing = false;
   #submissions: ReviewedSubmission[] = [];
@@ -157,7 +158,7 @@ export class InterviewController {
     logger: Logger;
     onFinished: () => void;
     reviewer: CodeReviewer;
-    floor: { echoTailMs: number };
+    floor: { echoTailMs: number; audioDir?: string };
     /** LeetCode slug to always use in Round 3 (demos and tests). */
     forcedProblem?: string;
   }) {
@@ -176,25 +177,35 @@ export class InterviewController {
       room: this.#room,
       logger: this.#logger,
       echoTailMs: opts.floor.echoTailMs,
+      audioDir: opts.floor.audioDir,
       defaultSeconds: () => DEFAULT_ANSWER_SEC[this.#stage],
       maxSeconds: () => (this.#stageStartedAt ? Math.max(5, Math.round(this.#secondsLeft() + OVERTIME_SEC)) : null),
       onAnswerTimeUp: (info) => void this.#onAnswerTimeUp(info),
       // The question was asked just now (in the turn that called handOver).
       lastLineWasQuestion: () => this.#awaitingAnswer && Date.now() - this.#lastAssistantAt < 4000,
+      turnNote: (extra) => this.turnNote(extra),
+      isBusy: () => this.#transitioning || this.#ended,
+      askToRepeat: () => this.#session.generateReply({ instructions: ASK_TO_REPEAT_INSTRUCTIONS }),
     });
     this.#silence = new SilenceWatch({
       session: this.#session,
       logger: this.#logger,
-      // While code is being reviewed the candidate is waiting for the interviewer, not stuck.
-      isPaused: () => this.#transitioning || this.#ended || this.#stageStartedAt === 0 || this.#reviewing,
+      // While code is being reviewed the candidate is waiting for the interviewer, not stuck. While
+      // their answer clock runs, the clock is what ends a silence: check-ins would only disturb them.
+      isPaused: () =>
+        this.#transitioning || this.#ended || this.#stageStartedAt === 0 || this.#reviewing || this.#floor.counting,
       getContext: () => ({ stage: this.#stage, afterQuestion: this.#awaitingAnswer, micMuted: this.#micMuted() }),
       onNudge: (nudge) => {
         // A check-in isn't a new question: the candidate's answer clock keeps running.
         this.#floor.keepWindow();
+        this.#floor.yieldToInterviewer("check-in");
         this.#session.generateReply({ instructions: silenceInstructions(nudge) });
       },
     });
 
+    this.#session.on(voice.AgentSessionEventTypes.SpeechCreated, () => {
+      this.#linesCreated++;
+    });
     this.#session.on(voice.AgentSessionEventTypes.ConversationItemAdded, ({ item }) => {
       if (item.type !== "message") return;
       const text = (item.textContent ?? "").trim();
@@ -226,7 +237,6 @@ export class InterviewController {
   /** The candidate, so check-ins can tell when their microphone is muted. */
   watchCandidate(participant: RemoteParticipant): void {
     this.#candidateParticipant = participant;
-    this.#floor.watchCandidate(participant);
   }
 
   /** Facial expressions for the Tavus avatar (absent when running voice-only). */
@@ -239,15 +249,29 @@ export class InterviewController {
     return this.#submissions;
   }
 
-  /** The candidate clicked "Done" (or pressed Space). */
+  /** The candidate clicked "Done" (or pressed Space): their answer goes to the interviewer now. */
   async candidateDone(): Promise<string> {
     if (this.#ended) return "ended";
-    const result = await this.#floor.candidateDone();
-    if (result === "nothing_said") {
-      this.#floor.expectLine();
-      this.#session.generateReply({ instructions: DONE_WITHOUT_ANSWER_INSTRUCTIONS });
+    return this.#floor.candidateDone((spoke) => (spoke ? undefined : DONE_WITHOUT_SPEECH_NOTE));
+  }
+
+  /**
+   * The avatar left the call while the interviewer was talking, and its voice moved to the room:
+   * the rest of that line went to the avatar that left. Stop it and have the interviewer say what
+   * happened and repeat itself.
+   */
+  async avatarLeft(): Promise<void> {
+    const candidateHasFloor = () => this.#floor.owner === "candidate";
+    if (this.#ended || candidateHasFloor()) return;
+    try {
+      void this.#session.interrupt({ force: true }).await.catch(() => {});
+    } catch {
+      // a line that can't be interrupted: let it end
     }
-    return result;
+    await this.#waitFor(() => this.#session.agentState !== "speaking" && !this.#transitioning, 8000);
+    if (this.#ended || candidateHasFloor()) return;
+    this.#logger.info({ stage: this.#stage }, "repeating the line the avatar didn't play");
+    await this.#deliver(AVATAR_DROPPED_INSTRUCTIONS);
   }
 
   /** The candidate's browser heard them cut in over the interviewer ("wait, wait"). */
@@ -258,11 +282,9 @@ export class InterviewController {
     return result;
   }
 
-  /** The private timing note sent with each finished candidate turn (see gemini-turns.ts). */
-  turnNote(): string | null {
-    if (this.#ended || this.#transitioning || !this.#stageStartedAt) return null;
-    const extra = this.#turnNoteExtra;
-    this.#turnNoteExtra = undefined;
+  /** The private note sent with each finished candidate turn: time left, plus `extra`. */
+  turnNote(extra?: string): string | null {
+    if (this.#ended || this.#transitioning || !this.#stageStartedAt) return extra ? `[note: ${extra}]` : null;
     return turnTimeNote(this.#stage, this.#secondsLeft(), extra);
   }
 
@@ -510,7 +532,7 @@ export class InterviewController {
       // stage's instructions are already active, so its first question follows that answer.
       returns: askedJustNow
         ? "Noted. You just asked the candidate a question, so produce no speech at all now (not even filler) and wait for their answer. Then react briefly and continue with the next part of the interview."
-        : finishStageResult(next, transitionLine),
+        : finishStageResult(next, transitionLine, this.#problem),
     });
   }
 
@@ -538,14 +560,15 @@ export class InterviewController {
     this.#timeNote = undefined;
     this.#silence.reset("new stage");
     this.#scheduleDeadlines(stage);
-    await this.#publishStage(stage);
+    // For the UI; on a slow connection this took seconds, so the interviewer doesn't wait for it.
+    void this.#publishStage(stage);
     this.#logger.info({ stage, budgetSec: this.#budget(stage), entry: entry.mode }, "stage started");
 
     if (entry.mode === "start") {
       if (this.#candidate.style !== "tough") this.#expressions?.show("happiness", "greeting");
       this.#session.generateReply({ instructions: greetingInstructions(this.#candidate) });
     } else if (entry.mode === "timer" && stage !== "intro") {
-      void this.#deliver(bridgeInstructions(stage, entry.cutIn));
+      void this.#deliver(bridgeInstructions(stage, entry.cutIn, this.#problem));
     }
     // entry.mode === "tool": Gemini already replies to the finishStage result with its transition.
   }
@@ -556,7 +579,6 @@ export class InterviewController {
    * line has played.
    */
   async #deliver(line: string): Promise<void> {
-    if (this.#session.userState === "speaking") this.#session.clearUserTurn();
     this.#floor.takeForInterviewer();
     try {
       await this.#session.generateReply({ instructions: line, allowInterruptions: false }).waitForPlayout();
@@ -569,6 +591,7 @@ export class InterviewController {
   async #say(line: string, keep = true): Promise<void> {
     if (keep) this.#floor.keepWindow();
     else this.#floor.expectLine();
+    this.#floor.yieldToInterviewer("interviewer line");
     try {
       await this.#session.generateReply({ instructions: line }).waitForPlayout();
     } catch (error) {
@@ -635,29 +658,23 @@ export class InterviewController {
     this.#session.updateAgent(this.#buildAgent(next, { mode: "timer", cutIn }));
   }
 
-  /** The candidate's answer time (from handOver) ran out. */
+  /**
+   * The candidate's answer time (from handOver) ran out: like Done, their turn ends and Gemini
+   * replies, told that time ran out (and whether they were still talking, or said nothing).
+   */
   async #onAnswerTimeUp({ spoke, speakingNow }: AnswerTimeUp): Promise<void> {
-    if (this.#transitioning || this.#ended || this.#session.agentState !== "listening") return;
+    if (this.#transitioning || this.#ended || this.#floor.owner !== "candidate") return;
     // The round itself is over: its deadline takes care of moving on.
     if (this.#secondsLeft() <= 0) return;
+    let stillTalking = false;
     if (speakingNow) {
       // Let them finish the sentence they're in.
       const paused = await this.#waitFor(() => this.#session.userState !== "speaking", 3000);
-      if (this.#transitioning || this.#ended || this.#session.agentState !== "listening") return;
-      if (!paused) {
-        await this.#deliver(ANSWER_TIME_UP_CUT_IN);
-        return;
-      }
-      spoke = true;
-    }
-    if (spoke) {
-      this.#turnNoteExtra = "Their time for this answer ran out.";
-      this.#session.commitUserTurn();
-      return;
+      if (this.#transitioning || this.#ended || this.#floor.owner !== "candidate") return;
+      stillTalking = !paused;
     }
     this.#silence.reset("answer time up");
-    this.#floor.expectLine();
-    this.#session.generateReply({ instructions: NO_ANSWER_INSTRUCTIONS });
+    this.#floor.endCandidateTurn("time up", answerTimeUpNote(this.#stage, spoke || speakingNow || this.#floor.candidateSpoke, stillTalking));
   }
 
   async #finish(by: "tool" | "timer"): Promise<void> {
@@ -686,8 +703,11 @@ export class InterviewController {
       this.#farewellPending = false;
     } else {
       // The goodbye is Gemini's reply to the endInterview result: wait for it to start and finish.
+      // The line that called the tool may still be playing; the goodbye is the next one.
       this.#floor.takeForInterviewer();
-      await this.#waitFor(() => this.#session.agentState === "speaking", 6000, true);
+      const linesBefore = this.#linesCreated;
+      await this.#waitFor(() => this.#linesCreated > linesBefore, 6000, true);
+      await this.#waitFor(() => this.#session.agentState === "speaking", 4000, true);
       await this.#waitFor(() => this.#session.agentState !== "speaking", 15000, true);
     }
     // Don't let any late reply play (or show in the transcript) after the goodbye.

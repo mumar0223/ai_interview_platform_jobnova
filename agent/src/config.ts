@@ -38,19 +38,24 @@ const EnvSchema = z
     TAVUS_FACE_ID: optional,
     // Must be an "echo" pal with LiveKit transport; leave empty to use LiveKit's stock pal.
     TAVUS_PAL_ID: optional,
+    // Tests: a stand-in avatar instead of Tavus (no Tavus minutes), which can leave mid-call
+    // after AVATAR_FAKE_LEAVE_SEC to test the switch to voice only.
+    AVATAR_FAKE: z.preprocess(
+      blankToUndefined,
+      z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+    ),
+    AVATAR_FAKE_LEAVE_SEC: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).optional()),
 
     // Stage lengths: "standard" (~23 min) or "quick" (~10 min, for demos and recordings).
     // "test" (~3 min) forces short stages for automated tests, overriding the candidate's choice.
     INTERVIEW_PACE: z.preprocess(blankToUndefined, z.enum(["standard", "quick", "test"]).default("standard")),
     // Optional LeetCode slug to always use in Round 3 (for demos and tests), e.g. "two-sum".
     CODING_PROBLEM: optional,
-    // Longest silence (ms) the interviewer waits before replying when it isn't sure the
-    // candidate has finished. Higher = fewer cut-offs for hesitant speakers, slower replies.
-    // The candidate can always end an answer instantly with "Done", so this can be generous.
-    TURN_PATIENCE_MS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1000).max(8000).default(4000)),
-    // The candidate's mic stays off this long after the interviewer stops, so the tail of its own
+    // The candidate's turn opens this long after the interviewer stops, so the tail of its own
     // echo can't be heard as an answer.
     ECHO_TAIL_MS: z.preprocess(blankToUndefined, z.coerce.number().int().min(0).max(2000).default(600)),
+    // Dev only: save each candidate turn here as a WAV file, exactly as Gemini got it.
+    TURN_AUDIO_DIR: optional,
 
     // Submitted Round 3 code is reviewed by a separate text model (Live only watches the screen).
     REVIEW_MODEL: z.preprocess(blankToUndefined, z.string().default("gemini-3.8-flash")),
@@ -68,7 +73,7 @@ const EnvSchema = z
       message: "set GOOGLE_CLIENT_EMAIL + GOOGLE_PRIVATE_KEY, or GOOGLE_APPLICATION_CREDENTIALS",
     },
   )
-  .refine((e) => !e.AVATAR_ENABLED || e.TAVUS_API_KEY, {
+  .refine((e) => !e.AVATAR_ENABLED || e.AVATAR_FAKE || e.TAVUS_API_KEY, {
     path: ["TAVUS_API_KEY"],
     message: "is required when AVATAR_ENABLED is true",
   })
@@ -102,11 +107,12 @@ export const config = {
     apiKey: env.TAVUS_API_KEY,
     faceId: env.TAVUS_FACE_ID,
     palId: env.TAVUS_PAL_ID,
+    fake: env.AVATAR_FAKE,
+    fakeLeaveSec: env.AVATAR_FAKE_LEAVE_SEC,
   },
   pace: env.INTERVIEW_PACE,
   codingProblem: env.CODING_PROBLEM,
-  turnPatienceMs: env.TURN_PATIENCE_MS,
-  floor: { echoTailMs: env.ECHO_TAIL_MS },
+  floor: { echoTailMs: env.ECHO_TAIL_MS, audioDir: env.TURN_AUDIO_DIR },
   review: { model: env.REVIEW_MODEL, location: env.REVIEW_LOCATION, thinking: env.REVIEW_THINKING },
   emotion: { model: env.EMOTION_MODEL, location: env.EMOTION_LOCATION },
 } as const;
