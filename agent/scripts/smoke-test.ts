@@ -169,7 +169,7 @@ room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: unknown, participa
 // keep the latest text per segment (same merge the browser hook does).
 const segments = new Map<string, string>();
 room.registerTextStreamHandler("lk.transcription", async (reader, info) => {
-  const text = (await reader.readAll()).trim();
+  const text = (await reader.readAll().catch(() => "")).trim(); // ends early if we disconnect
   const segment = reader.info.attributes?.["lk.segment_id"] ?? reader.info.streamId;
   const who = info.identity.startsWith("candidate-") ? "candidate" : "interviewer";
   if (text) segments.set(segment, `${who}: ${text}`);

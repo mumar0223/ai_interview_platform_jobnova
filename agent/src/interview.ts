@@ -6,18 +6,19 @@ import {
   STAGES,
 } from "@jobnova/shared";
 import { llm, voice } from "@livekit/agents";
-import { AudioFrame, type Room } from "@livekit/rtc-node";
+import { type RemoteParticipant, type Room, TrackSource } from "@livekit/rtc-node";
 import { z } from "zod";
-import { CandidateActivity } from "./candidate-activity.ts";
 import { pickProblem } from "./problems.ts";
 import {
   FAREWELL_INSTRUCTIONS,
   type StageContext,
   bridgeInstructions,
   greetingInstructions,
+  silenceInstructions,
   softDeadlineNote,
   stageInstructions,
 } from "./prompts.ts";
+import { SilenceWatch } from "./silence-watch.ts";
 
 type Logger = {
   info: (obj: object, msg: string) => void;
@@ -25,9 +26,6 @@ type Logger = {
 };
 
 type Entry = { mode: "start" } | { mode: "tool" } | { mode: "timer"; cutIn: boolean };
-
-/** The Gemini realtime session's internal client-event queue (not in the plugin's public types). */
-type ClientEventSink = { sendClientEvent: (event: { type: "realtime_input"; value: object }) => void };
 
 /** Fraction of a stage that must pass before the interviewer may end it early by itself. */
 const MIN_STAGE_FRACTION: Record<InterviewStage, number> = {
@@ -41,8 +39,6 @@ const MIN_STAGE_FRACTION: Record<InterviewStage, number> = {
 const SOFT_DEADLINE_FRACTION = 0.8;
 /** At the hard deadline, wait this long for a natural pause before cutting in. */
 const PAUSE_GRACE_MS = 3000;
-/** 100 ms of silence at Gemini Live's input rate, sent in place of the candidate's audio during a cut-in. */
-const SILENCE_FRAME = new AudioFrame(new Int16Array(1600), 16000, 1, 1600);
 
 /** One agent per stage (LiveKit multi-agent). All share the same tool objects, so a handoff only
  *  changes instructions and Gemini Live keeps the same session (no reconnect, no audio gap). */
@@ -68,8 +64,12 @@ class StageAgent extends voice.Agent {
  * - the interviewer calls `finishStage` (after a minimum time), which hands off to the next agent;
  * - the stage's hard deadline passes. The controller waits up to 3 s for a pause, then cuts in,
  *   even if the candidate is still talking (their audio is paused for the short transition line
- *   so Gemini doesn't stop to listen).
+ *   so the interviewer can't be talked over).
  * At 80% of each stage the interviewer is quietly told to wrap up after the current answer.
+ * A silence watch makes the interviewer check in when nobody has spoken for a while.
+ *
+ * "The candidate is talking" is LiveKit's user state, driven by Silero VAD on noise-cleaned
+ * audio; turns end when LiveKit's turn detector says so (see main.ts).
  */
 export class InterviewController {
   readonly #session: voice.AgentSession;
@@ -85,10 +85,12 @@ export class InterviewController {
   #stageStartedAt = 0;
   #transitioning = false;
   #ended = false;
-  readonly #activity: CandidateActivity;
+  readonly #silence: SilenceWatch;
+  #candidate_participant: RemoteParticipant | null = null;
   /** True when the interviewer's last words were a question the candidate hasn't answered yet. */
   #awaitingAnswer = false;
   #lastAssistantAt = 0;
+  #lastAssistantComplete = true;
   #farewellPending = false;
   #timers: NodeJS.Timeout[] = [];
   #summaries: Partial<Record<InterviewStage, string>> = {};
@@ -113,16 +115,28 @@ export class InterviewController {
     this.#logger = opts.logger;
     this.#onFinished = opts.onFinished;
     this.#tools = this.#buildTools();
-    this.#activity = new CandidateActivity(opts.room);
+    this.#silence = new SilenceWatch({
+      session: this.#session,
+      logger: this.#logger,
+      isPaused: () => this.#transitioning || this.#ended || this.#stageStartedAt === 0,
+      getContext: () => ({ stage: this.#stage, afterQuestion: this.#awaitingAnswer, micMuted: this.#micMuted() }),
+      onNudge: (nudge) => {
+        this.#session.generateReply({ instructions: silenceInstructions(nudge) });
+      },
+    });
 
     this.#session.on(voice.AgentSessionEventTypes.ConversationItemAdded, ({ item }) => {
       if (item.type !== "message") return;
       const text = (item.textContent ?? "").trim();
       if (!text) return;
-      if (item.role === "user") this.#awaitingAnswer = false;
-      else if (item.role === "assistant") {
+      if (item.role === "user") {
+        this.#awaitingAnswer = false;
+        // Pasted code (typed chat) counts as the candidate doing something.
+        this.#silence.reset("candidate message");
+      } else if (item.role === "assistant") {
         this.#awaitingAnswer = text.endsWith("?");
         this.#lastAssistantAt = Date.now();
+        this.#lastAssistantComplete = !item.interrupted;
       }
     });
   }
@@ -135,15 +149,24 @@ export class InterviewController {
     return this.#buildAgent("intro", { mode: "start" });
   }
 
-  /** Starts listening to the candidate's mic, to know when they're talking (for cut-ins). */
-  watchCandidate(identity: string): void {
-    this.#activity.start(identity);
+  /** The candidate, so check-ins can tell when their microphone is muted. */
+  watchCandidate(participant: RemoteParticipant): void {
+    this.#candidate_participant = participant;
   }
 
   dispose(): void {
     this.#ended = true;
     this.#clearTimers();
-    this.#activity.close();
+    this.#silence.dispose();
+  }
+
+  #micMuted(): boolean {
+    const p = this.#candidate_participant;
+    if (!p) return false;
+    for (const pub of p.trackPublications.values()) {
+      if (pub.source === TrackSource.SOURCE_MICROPHONE) return pub.muted === true;
+    }
+    return true; // no microphone track at all
   }
 
   // ---- Tools -------------------------------------------------------------------------------
@@ -241,6 +264,7 @@ export class InterviewController {
     this.#stage = stage;
     this.#stageStartedAt = Date.now();
     this.#transitioning = false;
+    this.#silence.reset("new stage");
     this.#scheduleDeadlines(stage);
     await this.#publishStage(stage);
     this.#logger.info({ stage, durationSec: this.#durations[stage], entry: entry.mode }, "stage started");
@@ -248,7 +272,7 @@ export class InterviewController {
     if (entry.mode === "start") {
       this.#session.generateReply({ instructions: greetingInstructions(this.#candidate) });
     } else if (entry.mode === "timer" && stage !== "intro") {
-      void this.#deliver(bridgeInstructions(stage, entry.cutIn), agent, stageInstructions(stage, this.#context(stage)));
+      void this.#deliver(bridgeInstructions(stage, entry.cutIn));
     }
     // entry.mode === "tool": Gemini already replies to the finishStage result with the bridge line.
   }
@@ -256,45 +280,22 @@ export class InterviewController {
   /**
    * Makes the interviewer say `line` now, exactly once.
    *
-   * If the candidate is talking (or just was), their turn is still open inside Gemini, which will
-   * answer it on its own; a generateReply on top of that would produce two replies. So the line
-   * goes into the agent's instructions instead, the candidate's audio is swapped for silence so
-   * Gemini closes their turn and can't be talked over, and Gemini's own reply delivers the line.
-   * If Gemini stays quiet, generateReply is the fallback.
+   * LiveKit owns turn-taking, so generateReply closes the candidate's open turn in Gemini and
+   * asks for the line. If the candidate is still talking, their audio is detached while the line
+   * plays: otherwise their speech would start a new turn and stop the interviewer mid-sentence.
    */
-  async #deliver(line: string, agent: voice.Agent, baseInstructions: string): Promise<void> {
-    const turnOpen = this.#activity.speaking || Date.now() - this.#activity.lastSpokeAt < 2000;
-    if (!turnOpen) {
-      await this.#session.generateReply({ instructions: line }).waitForPlayout().catch(() => {});
-      return;
+  async #deliver(line: string): Promise<void> {
+    const cutIn = this.#session.userState === "speaking";
+    if (cutIn) {
+      this.#session.clearUserTurn();
+      this.#session.input.setAudioEnabled(false);
     }
-
-    const realtime = this.#realtimeSession() as (llm.RealtimeSession & Partial<ClientEventSink>) | undefined;
-    // The instruction becomes the last thing in the candidate's open turn, so Gemini's answer to
-    // that turn is the transition line (system-instruction updates alone were ignored here).
-    realtime?.sendClientEvent?.({ type: "realtime_input", value: { text: `<instructions>${line}</instructions>` } });
-    this.#session.input.setAudioEnabled(false);
-    const pump = setInterval(() => realtime?.pushAudio(SILENCE_FRAME), 100);
     try {
-      const spoke = await this.#waitFor(() => this.#session.agentState === "speaking", 3500, true);
-      if (!spoke) {
-        this.#logger.info({}, "Gemini didn't answer the closed turn; requesting the line directly");
-        this.#session.generateReply({ instructions: line });
-        await this.#waitFor(() => this.#session.agentState === "speaking", 5000, true);
-      }
-      await this.#waitFor(() => this.#session.agentState !== "speaking", 25000, true);
+      await this.#session.generateReply({ instructions: line, allowInterruptions: !cutIn }).waitForPlayout();
+    } catch (error) {
+      this.#logger.warn({ error: error instanceof Error ? error.message : String(error) }, "interviewer line failed");
     } finally {
-      clearInterval(pump);
-      this.#session.input.setAudioEnabled(true);
-      await agent.updateInstructions(baseInstructions).catch(() => {});
-    }
-  }
-
-  #realtimeSession(): llm.RealtimeSession | undefined {
-    try {
-      return this.#session.currentAgent.getActivityOrThrow().realtimeLLMSession;
-    } catch {
-      return undefined;
+      if (cutIn) this.#session.input.setAudioEnabled(true);
     }
   }
 
@@ -325,11 +326,11 @@ export class InterviewController {
 
     // Give the candidate (or the interviewer) a moment to reach a natural pause.
     const paused = await this.#waitFor(
-      () => !this.#activity.speaking && this.#session.agentState !== "speaking",
+      () => this.#session.userState !== "speaking" && this.#session.agentState !== "speaking",
       PAUSE_GRACE_MS,
     );
     if (this.#ended) return;
-    const cutIn = !paused && this.#activity.speaking;
+    const cutIn = !paused && this.#session.userState === "speaking";
     if (this.#session.agentState === "speaking") this.#session.interrupt();
 
     this.#recordStage(undefined, []);
@@ -346,14 +347,18 @@ export class InterviewController {
 
     if (by === "timer") {
       if (this.#session.agentState === "speaking") this.#session.interrupt();
-      const agent = this.#session.currentAgent;
       const before = this.#lastAssistantAt;
       this.#farewellPending = true;
-      await this.#deliver(FAREWELL_INSTRUCTIONS, agent, stageInstructions("wrapup", this.#context("wrapup")));
+      await this.#deliver(FAREWELL_INSTRUCTIONS);
       if (this.#lastAssistantAt <= before) {
         // Gemini answered with an endInterview call; its reply to that call is the goodbye.
         await this.#waitFor(() => this.#session.agentState === "speaking", 6000, true);
         await this.#waitFor(() => this.#session.agentState !== "speaking", 15000, true);
+      }
+      if (this.#lastAssistantAt <= before || !this.#lastAssistantComplete) {
+        // The goodbye never came, or was cut off: ask once more.
+        this.#logger.info({}, "goodbye missing or cut off; asking again");
+        await this.#deliver(FAREWELL_INSTRUCTIONS);
       }
       this.#farewellPending = false;
     } else {

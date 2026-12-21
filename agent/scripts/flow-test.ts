@@ -158,7 +158,7 @@ room.on(RoomEvent.ParticipantAttributesChanged, (_changed: Record<string, string
   }
 });
 room.registerTextStreamHandler("lk.transcription", async (reader, info) => {
-  const text = (await reader.readAll()).trim();
+  const text = (await reader.readAll().catch(() => "")).trim(); // ends early if we disconnect
   const id = reader.info.attributes?.["lk.segment_id"] ?? reader.info.streamId;
   if (text) segments.set(id, `${ts()} ${info.identity.startsWith("candidate-") ? "CANDIDATE" : "interviewer"}: ${text}`);
 });

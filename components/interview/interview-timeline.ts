@@ -5,6 +5,43 @@ import { setupTextStream } from "@livekit/components-core";
 import { useRoomContext } from "@livekit/components-react";
 import { type Participant, ParticipantEvent, ParticipantKind, type Room, RoomEvent } from "livekit-client";
 import { useMemo, useSyncExternalStore } from "react";
+import { config as rxjsConfig } from "rxjs";
+
+/**
+ * Leaving mid-sentence is normal: when the room disconnects, livekit-client ends every text
+ * stream still arriving (the interviewer's live transcript) with a DataStreamError
+ * "AbnormalEnd". LiveKit's transcript helper reads those streams through rxjs without an error
+ * handler, so rxjs reported it as unhandled and Next.js showed a runtime error. Drop exactly
+ * that error; everything else is still reported.
+ */
+function isStreamCutByDisconnect(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.name === "DataStreamError" &&
+    /disconnected in the middle of receiving/i.test(error.message)
+  );
+}
+if (typeof window !== "undefined") {
+  const previous = rxjsConfig.onUnhandledError;
+  rxjsConfig.onUnhandledError = (error: unknown) => {
+    if (isStreamCutByDisconnect(error)) return;
+    if (previous) previous(error);
+    else
+      setTimeout(() => {
+        throw error;
+      });
+  };
+}
+
+/**
+ * Skip segments with no real words: empty or punctuation-only ("..."), and the placeholders
+ * Gemini sometimes emits as text instead of speaking: "<no speech>{pause}", "(No speech detected)".
+ */
+function isRealSpeech(text: string): boolean {
+  const stripped = text.replace(/<[^>]*>|\{[^}]*\}|\([^)]*no speech[^)]*\)|\[[^\]]*no speech[^\]]*\]/gi, "");
+  if (/^\W*no speech( detected)?\W*$/i.test(stripped)) return false;
+  return /[\p{L}\p{N}]/u.test(stripped);
+}
 
 export type StageMark = { stage: InterviewStage; at: number; durationSec: number };
 export type Segment = { id: string; fromCandidate: boolean; text: string; at: number };
@@ -75,17 +112,21 @@ class TimelineStore {
     };
     room.localParticipant.on(ParticipantEvent.IsSpeakingChanged, onSpeaking);
 
-    const sub = setupTextStream(room, "lk.transcription").subscribe((streams) => {
-      const now = Date.now();
-      this.#rawSegments = streams
-        // Skip empty and punctuation-only segments (Gemini sometimes "says" just "...").
-        .filter((s) => /[\p{L}\p{N}]/u.test(s.text))
-        .map((s) => {
-          const id = s.streamInfo.attributes?.["lk.segment_id"] ?? s.streamInfo.id;
-          if (!this.#firstSeen.has(id)) this.#firstSeen.set(id, now);
-          return { id, fromCandidate: s.participantInfo.identity === room.localParticipant.identity, text: s.text };
-        });
-      this.#rebuildSegments();
+    const sub = setupTextStream(room, "lk.transcription").subscribe({
+      error: (error: unknown) => {
+        if (!isStreamCutByDisconnect(error)) console.error("transcript stream failed", error);
+      },
+      next: (streams) => {
+        const now = Date.now();
+        this.#rawSegments = streams
+            .filter((s) => isRealSpeech(s.text))
+          .map((s) => {
+            const id = s.streamInfo.attributes?.["lk.segment_id"] ?? s.streamInfo.id;
+            if (!this.#firstSeen.has(id)) this.#firstSeen.set(id, now);
+            return { id, fromCandidate: s.participantInfo.identity === room.localParticipant.identity, text: s.text };
+          });
+        this.#rebuildSegments();
+      },
     });
 
     return () => {

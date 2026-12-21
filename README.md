@@ -40,9 +40,33 @@ only changes the instructions and Gemini Live keeps the same session (no reconne
    talked over, and the transition line is sent as the last part of that turn.
 4. **One switch only.** A lock keeps the tool call and the timer from both moving the stage.
 
-Whether the candidate is talking is measured from their mic audio on the agent side: with
-Gemini's server-side turn detection the session only learns about speech when the transcript
-arrives, which is too late for a cut-in.
+### Turn-taking, noise and silence
+
+Gemini hears the candidate's raw audio; there is no speech-to-text step. What changes is who
+decides that the candidate has finished:
+
+- **LiveKit decides turns, not Gemini.** Gemini's own detection only counts silence, so a
+  thinking pause ended the turn: even at 1.5 s it cut a hesitant answer twice. Now Silero VAD
+  finds speech and LiveKit's multimodal turn detector listens to *how* the candidate speaks to
+  tell a pause from the end of an answer. Endpointing is dynamic: about 0.4 s when the answer
+  is clearly over, up to `TURN_PATIENCE_MS` (3 s) when it isn't.
+- **Noise and echo are removed before anyone listens.** ai-coustics Voice Focus (LiveKit
+  Cloud) keeps the main speaker and drops background noise, other voices and leftover speaker
+  echo, so they don't start turns or show up as phantom "hello"/"thanks" bubbles.
+- **Adaptive interruptions.** "Mm-hm" and short noises don't stop the interviewer.
+- **Silence check-ins.** When neither side has spoken (noise doesn't count) the interviewer
+  checks in, worded naturally by Gemini, and mentions a muted mic if it sees one. The same
+  timings apply in every interview length:
+
+  | | 1st | 2nd | 3rd |
+  |---|---|---|---|
+  | Intro, Rounds 1–2, wrap-up | 15 s ("Take your time…" / "Still with me?") | +20 s ("Can you hear me?") | +25 s (skip, ask something else) |
+  | Round 3, coding | 40 s ("Talk me through it") | +50 s (offer a hint) | +60 s (firmer check-in) |
+
+`gemini-turns.ts` adapts the plugin's turn signals for Gemini Live: it keeps the first 2 s of
+speech (Gemini missed "Hi" otherwise), lets answers shorter than 0.5 s through, only opens a
+turn on real speech, and sends one end-of-turn signal so each turn gets exactly one reply
+(the plugin's two signals produced a junk "<no speech>" reply plus a late real one).
 
 ## How it connects
 
@@ -62,7 +86,8 @@ Gemini Live details that shaped the agent:
 - The LiveKit Google plugin doesn't forward video yet, so `vision.ts` encodes frames itself.
 - Vertex rejects the plugin's default non-blocking tool responses for 3.8 models, so tools
   are declared `BLOCKING`.
-- `proactivity` is on, so Gemini can stay quiet on input that isn't meant for it.
+- Gemini's automatic activity detection is off (LiveKit sends turn start and end), and
+  `proactivity` is off: with LiveKit deciding turns it answered with a literal "<no speech>".
 
 ## Project layout
 
@@ -82,13 +107,15 @@ my-app/
 │  │  ├─ prompts.ts            interviewer persona and per-stage instructions
 │  │  ├─ problems.ts           verified LeetCode problem bank, picked by experience level
 │  │  ├─ vision.ts             camera / screen frames → Gemini Live
-│  │  ├─ candidate-activity.ts is the candidate talking right now (mic level)
+│  │  ├─ gemini-turns.ts       LiveKit turn signals adapted for Gemini Live
+│  │  ├─ silence-watch.ts      "are you still there?" check-ins
 │  │  ├─ avatar.ts             Tavus avatar, falls back to voice-only on failure
 │  │  ├─ session-logging.ts    reply timing + debug transcripts
 │  │  ├─ config.ts             loads and validates env vars
 │  │  └─ google-auth.ts        service-account env vars → Vertex credentials
 │  └─ scripts/
 │     ├─ smoke-test.ts         reply latency and interruption, over real WebRTC
+│     ├─ turn-test.ts          hesitant answer with long pauses (+ optional background noise)
 │     └─ flow-test.ts          full scripted interview: cut-in, silence, screen share, pasted code
 ├─ shared/                   stages, durations, schemas used by both (@jobnova/shared)
 └─ .env.example              every variable the app and agent need
@@ -131,13 +158,23 @@ The flow test introduces itself, talks non-stop through Round 1 (the interviewer
 stays silent in Round 2, shares a screen with buggy Two Sum code in Round 3 and pastes a fix
 into the chat, then waits for the goodbye.
 
-Measured with `gemini-3.8-live` in `asia-south1` and LiveKit Cloud India South:
+Hesitant-answer test (55 s answer with 2.2 s and 1.8 s thinking pauses, synthetic voice),
+`gemini-3.8-live` in `asia-south1`, LiveKit Cloud India South:
 
-| Measure | Result |
+| Turn detection | Cut off mid-answer | Reply after the answer |
+|---|---|---|
+| Gemini, 0.6 s silence (before) | 1 of 1 runs | 1.8 s |
+| Gemini, 1.5 s silence, low sensitivity | 3 of 3 runs (twice each) | 0–4.4 s |
+| LiveKit turn detector, 3 s patience, avatar off | 0 of 5 runs (2 with noise) | 4.1–5.6 s |
+| LiveKit turn detector, 3 s patience, avatar on + noise | 1 of 2 runs | 4.2–5.1 s |
+
+The reply waits the full patience when the turn detector isn't sure the answer is over,
+which it often wasn't for the synthetic test voice; real speech usually ends more clearly.
+`TURN_PATIENCE_MS` trades cut-offs against reply speed.
+
+| Other measures | Result |
 |---|---|
-| Candidate stops speaking → interviewer starts replying | 1.7–2.6 s (one outlier at 4.5 s) |
-| Candidate interrupts → interviewer goes quiet | 1.0–1.9 s (one outlier at 3.3 s) |
-| Hard deadline while talking → cut-in line starts | about 2 s |
+| Candidate interrupts → interviewer goes quiet | 1.0–1.9 s (Phase 1 measurement) |
 | Role check (token route) | about 1–2.5 s |
 
 The Vertex service account needs only the **Vertex AI User** role.

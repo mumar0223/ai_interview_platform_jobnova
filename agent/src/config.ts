@@ -44,6 +44,9 @@ const EnvSchema = z
     INTERVIEW_PACE: z.preprocess(blankToUndefined, z.enum(["standard", "quick", "test"]).default("standard")),
     // Optional LeetCode slug to always use in Round 3 (for demos and tests), e.g. "two-sum".
     CODING_PROBLEM: optional,
+    // Longest silence (ms) the interviewer waits before replying when it isn't sure the
+    // candidate has finished. Higher = fewer cut-offs for hesitant speakers, slower replies.
+    TURN_PATIENCE_MS: z.preprocess(blankToUndefined, z.coerce.number().int().min(1000).max(8000).default(3000)),
   })
   .refine(
     (e) => e.GOOGLE_APPLICATION_CREDENTIALS || (e.GOOGLE_CLIENT_EMAIL && e.GOOGLE_PRIVATE_KEY),
@@ -89,6 +92,7 @@ export const config = {
   },
   pace: env.INTERVIEW_PACE,
   codingProblem: env.CODING_PROBLEM,
+  turnPatienceMs: env.TURN_PATIENCE_MS,
 } as const;
 
 export type AgentConfig = typeof config;

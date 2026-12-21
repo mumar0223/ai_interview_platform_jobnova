@@ -102,8 +102,11 @@ The problem is LeetCode ${p ? `#${p.id} "${p.title}" (${p.difficulty}; topics: $
 A card with the problem and its LeetCode link is now shown in the candidate's chat.
 1. Ask them to open the link and share their screen with the "Share screen" button.
 2. Before they type, ask them to explain their approach and its time complexity.
-3. While they code, watch their shared screen. When you spot a real issue, ask a pointed question
-   ("Are you sure about that loop condition?"), not more than about once a minute.
+3. While they code, watch their shared screen. Read the code in the latest frame carefully,
+   character by character (loop bounds, off-by-one, null checks), before saying anything about
+   it; never call code correct without having read it. If it's too small to read, ask them to
+   zoom in. When you spot a real issue, ask a pointed question ("Are you sure about that loop
+   condition?"), not more than about once a minute.
 4. Ask about edge cases and complexity when they finish. They may paste code into the chat:
    review it carefully when they do.
 5. If they are stuck for a while, give one small hint. Never give the full solution or dictate code.
@@ -155,5 +158,36 @@ export function softDeadlineNote(secondsLeft: number): string {
   return `About ${secondsLeft} seconds are left in this part. Don't ask any new question. When the candidate finishes their current answer, thank them in a few words and call finishStage.`;
 }
 
+/** What the interviewer says after a stretch of silence. Gemini words it; this sets the intent. */
+export function silenceInstructions(n: {
+  level: 0 | 1 | 2;
+  silentSec: number;
+  stage: InterviewStage;
+  afterQuestion: boolean;
+  micMuted: boolean;
+}): string {
+  const coding = n.stage === "coding";
+  const muted = n.micMuted
+    ? " Their microphone is muted, so tell them kindly that you can't hear them because their mic seems to be muted."
+    : "";
+  let intent: string | undefined;
+  if (coding) {
+    intent = [
+      "Gently ask them to talk you through what they're thinking or doing right now.",
+      "Ask whether they're stuck and offer one small hint (don't give the hint unless they say yes).",
+      "Check in more firmly: ask what's blocking them, and suggest a simpler first step if they want one.",
+    ][n.level];
+  } else {
+    intent = [
+      n.afterQuestion
+        ? "Tell them to take their time, and offer to repeat or rephrase the question."
+        : "Check whether they're still there, naturally (for example \"Are you still with me?\").",
+      "Ask whether they can hear you, in a natural way, and mention they can take a moment if needed.",
+      "Say it's fine to skip this one, and move on with a different question in the current part of the interview.",
+    ][n.level];
+  }
+  return `The candidate has been silent for about ${n.silentSec} seconds. ${intent ?? ""}${muted} One short sentence, warm and natural, worded differently from any earlier check-in. If you can see on camera that they're clearly busy (writing, reading the problem), acknowledge that instead.`;
+}
+
 export const FAREWELL_INSTRUCTIONS =
-  "Time is up. Say a brief, warm goodbye in one or two sentences: thank them for their time and wish them luck.";
+  "Time is up. Say a brief, warm goodbye out loud right now in one or two sentences: thank them for their time and wish them luck. Don't call any tool.";

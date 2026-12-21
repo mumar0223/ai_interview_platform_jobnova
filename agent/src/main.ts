@@ -1,10 +1,12 @@
 import { AGENT_NAME, DispatchMetadataSchema, MAX_SESSION_SEC, STAGE_DURATIONS } from "@jobnova/shared";
-import { type JobContext, ServerOptions, cli, defineAgent, log, voice } from "@livekit/agents";
+import { type JobContext, ServerOptions, cli, defineAgent, inference, log, voice } from "@livekit/agents";
 import * as google from "@livekit/agents-plugin-google";
-import { Behavior, EndSensitivity, StartSensitivity } from "@google/genai";
+import * as aiCoustics from "@livekit/plugins-ai-coustics";
+import { Behavior } from "@google/genai";
 import { fileURLToPath } from "node:url";
 import { startAvatar } from "./avatar.ts";
 import { config } from "./config.ts";
+import { fixGeminiTurnSignals } from "./gemini-turns.ts";
 import { ensureGoogleCredentials } from "./google-auth.ts";
 import { InterviewController } from "./interview.ts";
 import { attachSessionLogging } from "./session-logging.ts";
@@ -39,26 +41,33 @@ export default defineAgent({
         location: config.google.location,
         model: config.google.model,
         voice: config.google.voice,
-        // proactivity makes the plugin default to v1alpha, which Vertex Live doesn't serve.
         apiVersion: "v1beta1",
         // The plugin defaults 3.8 models to NON_BLOCKING tools, whose `willContinue` responses
         // Vertex rejects (closes the session with 1007). BLOCKING works on Vertex.
         toolBehavior: Behavior.BLOCKING,
-        // Lets Gemini stay silent on input that isn't meant for it (echo, "okay", background noise).
-        proactivity: true,
+        // No proactivity: with LiveKit deciding turns, Gemini's "stay silent" mode answered
+        // finished turns with a literal "<no speech>" instead of speaking.
         // Audio+video sessions are capped at 2 minutes without compression.
         contextWindowCompression: { slidingWindow: {} },
-        realtimeInputConfig: {
-          automaticActivityDetection: {
-            // Fewer false starts from noise or echo; end the candidate's turn promptly.
-            startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
-            endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
-            silenceDurationMs: 600,
-          },
-        },
+        // Gemini's own turn detection only counts silence, so a thinking pause ended the
+        // candidate's turn (even at 1.5 s it cut a hesitant answer twice). LiveKit decides
+        // turns instead (below) and tells Gemini when one starts and ends.
+        realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
       }),
-      // Gemini Live decides when the candidate's turn ends (server-side VAD).
-      turnHandling: { turnDetection: "realtime_llm" },
+      // Gemini still hears the candidate's raw audio (no speech-to-text in between). LiveKit
+      // only decides when they're done: Silero VAD finds speech, and LiveKit's multimodal turn
+      // detector listens to how they speak (trailing "and…", pitch, rhythm) to tell a thinking
+      // pause from the end of an answer.
+      turnHandling: {
+        turnDetection: new inference.TurnDetector(),
+        // Quick when the answer is clearly over, up to TURN_PATIENCE_MS (default 3 s) of
+        // patience mid-thought; adapts to the candidate's pace over the interview.
+        endpointing: { mode: "dynamic", minDelay: 400, maxDelay: config.turnPatienceMs },
+        // Backchannels ("mm-hm", "yeah") and short noises don't stop the interviewer. No
+        // pause-and-resume on a suspected interruption: the Tavus avatar output doesn't handle
+        // pausing, and its playback fell tens of seconds behind; a real interruption just stops.
+        interruption: { mode: "adaptive", minDuration: 500, resumeFalseInterruption: false },
+      },
     });
     attachSessionLogging(session, logger);
 
@@ -91,7 +100,24 @@ export default defineAgent({
       await vision.close();
     });
 
-    await session.start({ agent: controller.firstAgent(), room: ctx.room });
+    await session.start({
+      agent: controller.firstAgent(),
+      room: ctx.room,
+      inputOptions: {
+        // ai-coustics Voice Focus (LiveKit Cloud): keeps the dominant speaker and removes
+        // background noise, other voices and leftover speaker echo before VAD, the turn
+        // detector and Gemini hear it. This is what stops phantom "hello"/"thanks" turns.
+        noiseCancellation: aiCoustics.audioEnhancement({ model: aiCoustics.EnhancerModel.QuailVfS }),
+        // Pasted code arrives as chat text. The default handler always interrupts first; with
+        // the Tavus avatar an interrupt with nothing playing waits 5 s for an acknowledgement
+        // that never comes, so only interrupt when the interviewer is actually talking.
+        textInputCallback: (sess, ev) => {
+          if (sess.agentState === "speaking") sess.interrupt();
+          sess.generateReply({ userInput: ev.text });
+        },
+      },
+    });
+    fixGeminiTurnSignals(session);
     logger.info(
       {
         room: ctx.room.name,
@@ -105,7 +131,7 @@ export default defineAgent({
     );
 
     const participant = await ctx.waitForParticipant();
-    controller.watchCandidate(participant.identity);
+    controller.watchCandidate(participant);
     vision.start(participant.identity);
   },
 });
